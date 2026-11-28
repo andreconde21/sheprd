@@ -1058,6 +1058,25 @@ class ImportSessionsTests(unittest.TestCase):
         self.assertIn("1 sessions would be added", out.getvalue())
         self.assertEqual(cards.read_records(), [])
 
+    def test_a_preview_shows_the_last_messages_people_and_claude_wrote_not_tools(self):
+        path = os.path.join(self.projects, "pv.jsonl")
+        lines = [
+            {"type": "user", "message": {"content": "first question"}, "timestamp": "t1"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "an answer"}, {"type": "tool_use", "name": "Bash"}]}, "timestamp": "t2"},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "secret output"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}},
+            {"type": "user", "isMeta": True, "message": {"content": "meta"}},
+            {"type": "user", "message": {"content": "x" * 5000}, "timestamp": "t3"},
+            {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "a subagent"}]}},
+        ]
+        with open(path, "w") as handle:
+            handle.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        got = cards.transcript_tail(path, 10)
+        self.assertEqual([m["role"] for m in got], ["you", "claude", "you"])
+        self.assertEqual(got[1]["text"], "an answer")
+        self.assertTrue(got[2]["text"].endswith(" …") and len(got[2]["text"]) <= cards.PREVIEW_TEXT + 2)
+        self.assertEqual([m["text"] for m in cards.transcript_tail(path, 1)], [got[2]["text"]])
+
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
 class RelinkTests(unittest.TestCase):
