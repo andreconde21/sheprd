@@ -68,6 +68,13 @@ and the sidebar moves it into its project and renames the tab), `cards forget <k
 A session resumed elsewhere (`team relaunch`) drops its old record by itself. Agents that are not
 Claude run their command again in the same folder.
 
+In the sidebar the Closed list is grouped by project like the live one; ↺ on a row brings it
+back, a click opens the end of its conversation (`cards preview <key>`: the last messages you and
+Claude wrote, no tool output, read from the transcript on its machine) with Bring back and Delete.
+`cards import-sessions --days 14 [--write]` adds past interactive sessions that run nowhere, one per
+agent (its title, else its first prompt; the newest session), shown as "from history".
+A space Herdr recreates with a new id goes back to its project when only one project knew that name.
+
 ## Not (yet) like sheprd
 
 - Write-back covers status, decisions and the Done line; sheprd's

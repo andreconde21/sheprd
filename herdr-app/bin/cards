@@ -31,6 +31,7 @@ For the app and Conductore (not agents):
   cards close <terminal> [--save]    close an agent, keep it in that list
   cards bring-back <key>             resume it (same session, name, space)
   cards forget <key>                 drop it from the list
+  cards preview <key> [--messages 8]  the end of its conversation (json)
   cards import-sessions [--days 14] [--write]
                                      past Claude sessions into the list (dry run without --write)
 """
@@ -1690,6 +1691,65 @@ def cmd_import_sessions(args):
     print(f"{len(found)} sessions added to Closed")
 
 
+PREVIEW_TAIL = 400_000  # bytes of a transcript's end read for a preview
+PREVIEW_TEXT = 1200     # characters kept of each message
+
+
+def said(entry):
+    """(role, text) of a message a person typed or Claude wrote as text; None for tool calls,
+    tool results, meta lines and commands."""
+    kind = entry.get("type")
+    if kind == "user":
+        text = first_prompt(entry)
+        return ("you", text) if text else None
+    if kind != "assistant" or entry.get("isSidechain") or entry.get("isApiErrorMessage"):
+        return None
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "\n\n".join(x.get("text", "") for x in content if isinstance(x, dict) and x.get("type") == "text")
+    text = (content or "").strip()
+    return ("claude", text) if text else None
+
+
+def transcript_tail(path, count):
+    """The last [count] messages of a transcript, oldest first, each cut to PREVIEW_TEXT."""
+    try:
+        with open(path, "rb") as handle:
+            size = os.path.getsize(path)
+            handle.seek(max(0, size - PREVIEW_TAIL))
+            lines = handle.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    if size > PREVIEW_TAIL:
+        lines = lines[1:]  # cut mid-line
+    out = []
+    for line in reversed(lines):
+        if len(out) >= count:
+            break
+        if '"user"' not in line and '"assistant"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        got = said(entry)
+        if not got:
+            continue
+        role, text = got
+        if len(text) > PREVIEW_TEXT:
+            text = text[:PREVIEW_TEXT].rstrip() + " …"
+        out.append({"role": role, "text": text, "at": entry.get("timestamp")})
+    return out[::-1]
+
+
+def cmd_preview(args):
+    rec = next((r for r in read_records() if r["key"] == args.key), None) if RECORD_KEY.match(args.key or "") else None
+    if not rec:
+        fail(f"no closed agent {args.key}")
+    messages = transcript_tail(rec["transcript"], args.messages) if rec.get("transcript") else []
+    print(json.dumps({"key": args.key, "messages": messages}, ensure_ascii=False))
+
+
 def cmd_forget(args):
     try:
         os.remove(record_file(args.key))
@@ -1831,6 +1891,11 @@ def main():
     p.add_argument("key")
     p.add_argument("--force", action="store_true", help="even when its name runs a newer session")
     p.set_defaults(func=cmd_bring_back)
+
+    p = sub.add_parser("preview", help="the last messages of a closed agent's conversation (json, for apps)")
+    p.add_argument("key")
+    p.add_argument("--messages", type=int, default=8)
+    p.set_defaults(func=cmd_preview)
 
     p = sub.add_parser("import-sessions", help="add past Claude sessions that run nowhere to the closed list")
     p.add_argument("--days", type=int, default=14)

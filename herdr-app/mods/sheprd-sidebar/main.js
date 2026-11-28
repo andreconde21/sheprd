@@ -13,7 +13,7 @@
 // project, from its header's or an agent's right-click).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { agents, terminals, spaces, machines, panes, run, theme, shared, setShared, openOverlay, closeOverlay, props, exec, layout, window, playSound, knownAgents, notify } from "herdr";
 
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -290,6 +290,14 @@ async function runCards(args, on, timeout) {
 const CLOSED_EVERY_MS = 30000;
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
+const closedName = (rec) => rec.name || rec.title || rec.terminal;
+function closedWhen(rec, now) {
+  const at = Date.parse(rec.closed_at ?? "");
+  const how = rec.superseded ? "replaced by a newer session" : rec.closed_by === "closed" ? "closed"
+    : rec.closed_by === "imported" ? "from history" : rec.closed_by === "exited" ? "exited" : "gone";
+  return `${how}${Number.isFinite(at) ? ` ${duration(now - at)} ago` : ""}`;
+}
+const openPreview = (row) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 640, height: 560, props: { preview: row } });
 
 async function fetchClosed(list) {
   const out = { .../** @type {object} */ (shared("sheprd.closed") ?? {}) };
@@ -509,6 +517,7 @@ export default class SheprdSidebar extends View {
     const p = props() ?? {};
     if (p.newProject) return this.initPrompt(cx);
     if (p.newIn) return this.initNew(cx);
+    if (p.preview) return this.initPreview(cx);
     if (p.menu) return;
     this.folded = new Set();
     this.showHidden = localStorage.getItem("showHidden") === "1";
@@ -646,7 +655,7 @@ export default class SheprdSidebar extends View {
     const busy = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {});
     const head = h_flex().id("pj-closed").px(8).pt(8).h(30).flex_none().gap(6).items_center()
       .text_size(11).font_medium().text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-      .tooltip("Agents whose terminal is gone, kept until you delete them here. Bring back resumes the same session.")
+      .tooltip("Agents whose terminal is gone, kept until you delete them here. Click one to read how it ended; ↺ resumes the same session.")
       .on_click((_e, cx) => {
         this.showClosed = !open;
         localStorage.setItem("showClosed", this.showClosed ? "1" : "0");
@@ -657,35 +666,96 @@ export default class SheprdSidebar extends View {
       .child(div().child(String(crows.length)));
     if (!open) return [head];
     const now = Date.now();
+    // Like a live agent's row: a hollow dot for the status, the name, its space
+    // under it, and in the age's place a bring-back button.
     const line = (row) => {
       const rec = row.rec;
       const id = closedId(row);
-      const name = rec.name || rec.title || rec.terminal;
-      const closedAt = Date.parse(rec.closed_at ?? "");
-      const when = Number.isFinite(closedAt) ? `${duration(now - closedAt)} ago` : "";
-      const how = rec.superseded ? "replaced by a newer session" : rec.closed_by === "closed" ? "closed" : rec.closed_by === "imported" ? "from history" : rec.closed_by === "exited" ? "exited" : "gone";
-      const sub = [row.project ?? "Other", row.spaceName, `${how} ${when}`.trim()].filter(Boolean).join(" · ");
-      const tip = [rec.title, rec.cwd, rec.superseded ? `${rec.name} runs a newer session now: only Delete` : rec.resumable ? `Claude session ${rec.session}` : `no session to resume: runs ${rec.program || "its command"} again`,
-        row.spaceAlive ? "back into its space" : "into a new space in its project"].filter(Boolean).join("\n");
-      return h_flex().id(`cl-${id}`).px(8).py(4).flex_none().rounded(8).items_center().gap(8)
-        .hover((s) => s.bg(t.hover)).tooltip(tip)
+      const sub = [row.spaceName, closedWhen(rec, now), row.machine !== "local" ? machineTag(row.machine) : null].filter(Boolean).join(" · ");
+      return h_flex().id(`cl-${id}`).px(8).py(4).flex_none().rounded(8).items_start().gap(8)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .tooltip(`${rec.cwd ?? ""}\nClick: the end of its conversation`)
+        .when(Boolean(busy[id]), (el) => el.opacity(0.45))
+        .on_click(() => openPreview(row))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
-          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 220, height: (row.rec.superseded ? 1 : row.rec.resumable ? 3 : 2) * 28 + 10, props: { menu: { closed: row } } });
+          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 220, height: (row.rec.superseded ? 2 : row.rec.resumable ? 4 : 3) * 28 + 10, props: { menu: { closed: row } } });
         })
+        .child(div().pt(5).flex_none().child(div().size(8).rounded(4).border_1().border_color(t.dim)))
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().truncate().text_color(t.muted).child(name))
+          .child(div().truncate().text_color(t.muted).child(closedName(rec)))
           .child(div().truncate().text_size(11).text_color(t.dim).child(sub)))
-        .when(row.machine !== "local", (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machineTag(row.machine))))
-        .when(!rec.superseded, (el) => el.child(div().id(`cb-${id}`).flex_none().px(6).h(20).rounded(5).flex().items_center().text_size(11)
-          .bg(t.raised).text_color(busy[id] ? t.dim : t.foreground).hover((s) => s.bg(t.hover)).cursor_pointer()
-          .on_click((_e, cx) => {
-            cx.stop_propagation();
-            bringBack(row);
-          })
-          .child(busy[id] ?? "Bring back")));
+        .child(rec.superseded
+          ? div().flex_none().text_size(11).text_color(t.dim).child("replaced")
+          : div().id(`cb-${id}`).flex_none().w(22).h(20).rounded(5).flex().items_center().justify_center().text_size(13)
+            .text_color(busy[id] ? t.dim : t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(busy[id] ?? (row.spaceAlive ? "Bring back, into its space" : "Bring back, into a new space in its project"))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              bringBack(row);
+            })
+            .child(busy[id] ? "…" : "↺"));
     };
-    return [head, ...crows.map(line)];
+    // Grouped like the live list: projects in their saved order, Other last.
+    const v = view();
+    const order = [...v.projects.filter((x) => x.pinned), ...v.projects.filter((x) => !x.pinned)].map((x) => x.name);
+    const groups = new Map([...order, null].map((name) => [name, []]));
+    for (const row of crows) (groups.get(row.project) ?? groups.get(null)).push(row);
+    const out = [head];
+    for (const [name, rows] of groups) {
+      if (!rows.length) continue;
+      out.push(h_flex().id(`clp-${name ?? "other"}`).px(8).pt(6).h(24).flex_none().gap(6).items_center().text_size(11).text_color(t.dim)
+        .child(div().truncate().child(name ?? "Other"))
+        .child(div().child(String(rows.length))));
+      out.push(...rows.map(line));
+    }
+    return out;
+  }
+
+  // The preview dialog: how a closed agent's conversation ended, read from its
+  // transcript on its own machine (`cards preview`).
+  initPreview(cx) {
+    const row = props().preview;
+    this.preview = { loading: true, messages: [], error: null };
+    cx.spawn(async (cx) => {
+      const r = await runCards(["preview", row.rec.key, "--messages", "10"], machineOf(row.machine), 20000);
+      try {
+        if (r?.code !== 0) throw new Error(firstLine(r) || "could not read it");
+        this.preview = { loading: false, messages: JSON.parse(r.stdout).messages ?? [], error: null };
+      } catch (err) {
+        this.preview = { loading: false, messages: [], error: String(err?.message ?? err) };
+      }
+      cx.notify();
+    });
+  }
+
+  previewView(t) {
+    const p = props();
+    const row = p.preview;
+    const rec = row.rec;
+    const pv = this.preview ?? { loading: true, messages: [] };
+    const meta = [row.project ?? "Other", row.spaceName, closedWhen(rec, Date.now()), row.machine !== "local" ? machineTag(row.machine) : null].filter(Boolean).join(" · ");
+    const stamp = (at) => {
+      const d = new Date(at ?? "");
+      return Number.isFinite(d.getTime()) ? ` · ${d.toLocaleString([], { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}` : "";
+    };
+    const body = pv.loading ? "_Reading the transcript…_"
+      : pv.error ? `_${pv.error}_`
+      : pv.messages.length ? pv.messages.map((m) => `**${m.role === "you" ? "You" : "Claude"}**${stamp(m.at)}\n\n${m.text}`).join("\n\n---\n\n")
+      : "_Nothing to show: no messages in its transcript._";
+    const button = (id, label, action, primary) => div().id(id).px(12).h(30).flex().items_center().rounded(7).cursor_pointer()
+      .bg(primary ? t.solid : t.raised).when(primary, (el) => el.text_color(t.solid_foreground))
+      .on_click(() => { closeOverlay(p.overlay); action(); }).child(label);
+    return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.8)
+      .child(v_flex().gap(2).flex_none()
+        .child(div().text_size(14).font_semibold().truncate().child(closedName(rec)))
+        .child(div().text_size(11.5).text_color(t.dim).truncate().child(meta)))
+      .child(v_flex().id("pv-body").flex_1().min_h(0).overflow_y_scrollbar().child(TextView.markdown(`pv-${closedId(row)}`, body).selectable(true)))
+      .child(h_flex().gap(8).flex_none().items_center()
+        .child(button("pv-forget", "Delete from this list", () => forgetClosed(row)))
+        .child(div().flex_1())
+        .child(button("pv-close", "Close", () => {}))
+        .when(!rec.superseded, (el) => el.child(button("pv-back", "Bring back", () => bringBack(row), true))));
   }
 
   // sheprd-doc: an agent recorded a document to show (`cards doc`). Each new one
@@ -927,6 +997,7 @@ export default class SheprdSidebar extends View {
       const row = p.menu.closed;
       // Superseded: its name runs a newer session now; resuming this one would act on old state.
       return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+        .child(item("m-preview", "Read how it ended", () => openPreview(row)))
         .when(!row.rec.superseded, (el) => el.child(item("m-back", "Bring back", () => bringBack(row))))
         .when(!row.rec.superseded && Boolean(row.rec.resumable), (el) => el.child(item("m-cmd", "Copy resume command", () => copyText(resumeCommand(row.rec), "the resume command"))))
         .child(item("m-forget", "Delete from this list", () => forgetClosed(row), true));
@@ -1188,6 +1259,7 @@ export default class SheprdSidebar extends View {
     const p = props() ?? {};
     if (p.newProject) return this.promptView(t);
     if (p.newIn) return this.newView(t);
+    if (p.preview) return this.previewView(t);
     if (p.menu) return this.menuView(t);
 
     const now = Date.now();
