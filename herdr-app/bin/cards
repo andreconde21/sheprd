@@ -1478,6 +1478,9 @@ def cmd_restart(args):
     session = session_of_pid(pid)
     if prog != "claude" or not session:
         fail(f"{terminal} is not running a Claude session")
+    if t.get("pid") and t.get("pid") == pid:
+        # `bash -lc '… exec claude'` (a bring-back, a team relaunch): no shell is left to resume in.
+        fail(f"{terminal} runs Claude as the terminal itself, without a shell to resume in: close it and bring it back instead")
     state = agent_state(t)
     if state in ("working", "blocked") and not args.force:
         fail(f"{terminal} is {'working' if state == 'working' else 'waiting on you'}; restart it when it is idle", 2)
