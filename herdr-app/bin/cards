@@ -1389,10 +1389,10 @@ def running_jobs(pid):
     return jobs
 
 
-def save_and_check(terminal, t, args, done, doing):
+def save_and_check(terminal, t, args, done, doing, note=SAVE_NOTE):
     """The agent saved its notes (with --save) and is idle with no jobs a kill would end, or fail."""
     if args.save and not args.force:
-        sent = subprocess.run([hc_binary(), "send", terminal, "--", SAVE_NOTE], capture_output=True, text=True, timeout=15)
+        sent = subprocess.run([hc_binary(), "send", terminal, "--", note], capture_output=True, text=True, timeout=15)
         if sent.returncode != 0:
             fail(f"could not ask {terminal} to save: {(sent.stderr or sent.stdout).strip()[:200]}; not {done}")
         # Close only after it was seen working on the note and then stopping; otherwise leave it.
@@ -1445,8 +1445,13 @@ def cmd_close(args):
     print(json.dumps({"closed": key}))
 
 
+RESTART_SAVE_NOTE = ("You are about to be restarted in place to free memory: the same session resumes in this terminal "
+                     "in a minute. Save what you need now (your state file: current cards, next steps), including every "
+                     "scheduled wakeup, /loop or cron job you set in this session with its time: they do not survive "
+                     "the restart. Then end your turn.")
 RESTART_NOTE = ("You were restarted in place to free memory: same session, same terminal and tab. Foreground "
-                "commands you had running were stopped. Re-read your state file if you have one and continue.")
+                "commands you had running were stopped, and scheduled wakeups, /loop and cron jobs you set in this "
+                "session are gone: set again the ones still due. Re-read your state file if you have one and continue.")
 
 
 def real_hc():
@@ -1476,7 +1481,7 @@ def cmd_restart(args):
     state = agent_state(t)
     if state in ("working", "blocked") and not args.force:
         fail(f"{terminal} is {'working' if state == 'working' else 'waiting on you'}; restart it when it is idle", 2)
-    t = save_and_check(terminal, t, args, "restarted", "restarting")
+    t = save_and_check(terminal, t, args, "restarted", "restarting", RESTART_SAVE_NOTE)
     pid, prog = fg_of(t)
     if prog != "claude" or session_of_pid(pid) != session:
         fail(f"{terminal} no longer runs that session; not restarted")
