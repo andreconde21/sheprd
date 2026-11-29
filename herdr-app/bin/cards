@@ -1579,8 +1579,9 @@ def cmd_bring_back(args):
             cmd += ["--cwd", rec["cwd"]]
         for k, v in labels.items():
             cmd += ["--label", f"{k}={v}"]
-        # A login shell, so the agent gets the same PATH as one started by hand; argv stays argv.
-        cmd += ["--", "bash", "-lc", 'export PATH="$HOME/.local/bin:$PATH"; exec "$@"', "bring-back", *argv]
+        # A login shell, so the agent gets the same PATH as one started by hand; argv stays argv. The
+        # shell stays after the agent ends, so `cards restart` can resume it in place later.
+        cmd += ["--", "bash", "-lc", 'export PATH="$HOME/.local/bin:$PATH"; "$@"; exec bash -l', "bring-back", *argv]
         got = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if got.returncode != 0:
             fail(f"hc run failed: {(got.stderr or got.stdout).strip()[:300]}")
