@@ -31,6 +31,7 @@ For the app and Conductore (not agents):
   cards close <terminal> [--save]    close an agent, keep it in that list
   cards bring-back <key>             resume it (same session, name, space)
   cards forget <key>                 drop it from the list
+  cards restart <t> [--save]         save, then resume the same session in the same terminal
   cards preview <key> [--messages 8]  the end of its conversation (json)
   cards import-sessions [--days 14] [--write]
                                      past Claude sessions into the list (dry run without --write)
@@ -45,6 +46,7 @@ import contextlib
 import glob
 import hashlib
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -1387,6 +1389,37 @@ def running_jobs(pid):
     return jobs
 
 
+def save_and_check(terminal, t, args, done, doing):
+    """The agent saved its notes (with --save) and is idle with no jobs a kill would end, or fail."""
+    if args.save and not args.force:
+        sent = subprocess.run([hc_binary(), "send", terminal, "--", SAVE_NOTE], capture_output=True, text=True, timeout=15)
+        if sent.returncode != 0:
+            fail(f"could not ask {terminal} to save: {(sent.stderr or sent.stdout).strip()[:200]}; not {done}")
+        # Close only after it was seen working on the note and then stopping; otherwise leave it.
+        if not wait_state(terminal, lambda x: agent_state(x) == "working", 90):
+            fail(f"{terminal} did not start saving within 90 s; not {done}")
+        after = wait_state(terminal, lambda x: not x or x.get("state") != "live" or agent_state(x) != "working",
+                           args.save_timeout)
+        if not after:
+            fail(f"{terminal} is still working after {args.save_timeout} s; not {done}")
+        if after.get("state") != "live":
+            fail(f"{terminal} ended while saving")
+        if agent_state(after) == "blocked":
+            fail(f"{terminal} is waiting on you after saving; not {done}")
+        t = after
+    jobs = running_jobs((t.get("foreground") or {}).get("pid") or t.get("pid"))
+    if jobs and not args.force:
+        fail(f"{terminal} still runs {len(jobs)} job(s) that {doing} would end: " + "; ".join(jobs[:3]), 3)
+    # Last look right before the kill: a message may have started a turn meanwhile.
+    last = hc_json("get", terminal, timeout=5) or {}
+    if agent_state(last) in ("working", "blocked") and not args.force:
+        fail(f"{terminal} started {'working' if agent_state(last) == 'working' else 'waiting on you'} again; not {done}", 2)
+    jobs = running_jobs((last.get("foreground") or {}).get("pid") or last.get("pid"))
+    if jobs and not args.force:
+        fail(f"{terminal} now runs {len(jobs)} job(s) that {doing} would end: " + "; ".join(jobs[:3]), 3)
+    return last
+
+
 def cmd_close(args):
     terminal = args.terminal_ref
     t = hc_json("get", terminal, timeout=5) or fail(f"no terminal {terminal}")
@@ -1399,32 +1432,7 @@ def cmd_close(args):
     key = f"{t['address']}@{t.get('created_ms') or 0}"
     old = next((r for r in read_records() if r["key"] == key), None)
     rec = record_from(t, old=old)
-    if args.save and not args.force:
-        sent = subprocess.run([hc_binary(), "send", terminal, "--", SAVE_NOTE], capture_output=True, text=True, timeout=15)
-        if sent.returncode != 0:
-            fail(f"could not ask {terminal} to save: {(sent.stderr or sent.stdout).strip()[:200]}; not closed")
-        # Close only after it was seen working on the note and then stopping; otherwise leave it.
-        if not wait_state(terminal, lambda x: agent_state(x) == "working", 90):
-            fail(f"{terminal} did not start saving within 90 s; not closed")
-        after = wait_state(terminal, lambda x: not x or x.get("state") != "live" or agent_state(x) != "working",
-                           args.save_timeout)
-        if not after:
-            fail(f"{terminal} is still working after {args.save_timeout} s; not closed")
-        if after.get("state") != "live":
-            fail(f"{terminal} ended while saving")
-        if agent_state(after) == "blocked":
-            fail(f"{terminal} is waiting on you after saving; not closed")
-        t = after
-    jobs = running_jobs((t.get("foreground") or {}).get("pid") or t.get("pid"))
-    if jobs and not args.force:
-        fail(f"{terminal} still runs {len(jobs)} job(s) that closing would end: " + "; ".join(jobs[:3]), 3)
-    # Last look right before the kill: a message may have started a turn meanwhile.
-    last = hc_json("get", terminal, timeout=5) or {}
-    if agent_state(last) in ("working", "blocked") and not args.force:
-        fail(f"{terminal} started {'working' if agent_state(last) == 'working' else 'waiting on you'} again; not closed", 2)
-    jobs = running_jobs((last.get("foreground") or {}).get("pid") or last.get("pid"))
-    if jobs and not args.force:
-        fail(f"{terminal} now runs {len(jobs)} job(s) that closing would end: " + "; ".join(jobs[:3]), 3)
+    t = save_and_check(terminal, t, args, "closed", "closing")
     rec["closed_at"] = now()
     rec["closed_by"] = "closed"
     for field in ("space_name", "tab_name", "project"):
@@ -1435,6 +1443,76 @@ def cmd_close(args):
     wait_state(terminal, lambda x: not x or x.get("state") != "live", 20)
     subprocess.run([hc_binary(), "rm", terminal], capture_output=True, timeout=15)
     print(json.dumps({"closed": key}))
+
+
+RESTART_NOTE = ("You were restarted in place to free memory: same session, same terminal and tab. Foreground "
+                "commands you had running were stopped. Re-read your state file if you have one and continue.")
+
+
+def real_hc():
+    """herdr-core itself: typing into a shell must not go through hc-inbox (no agent waits there)."""
+    real = os.path.expanduser("~/.local/bin/herdr-core")
+    return real if os.path.exists(real) else hc_binary()
+
+
+def fg_of(t):
+    fg = (t or {}).get("foreground") or {}
+    return fg.get("pid"), os.path.basename(((fg.get("argv") or [""])[0]) or "")
+
+
+def cmd_restart(args):
+    """Save, end the Claude process, and resume the same session in the same terminal's shell:
+    same address, tab and name, and a fresh process (an agent's memory grows over days)."""
+    terminal = args.terminal_ref
+    t = hc_json("get", terminal, timeout=5) or fail(f"no terminal {terminal}")
+    if t.get("state") != "live":
+        fail(f"{terminal} is not running")
+    if os.path.basename(((t.get("argv") or [""])[0]) or "") not in SHELLS:
+        fail(f"{terminal} runs Claude without a shell around it: close it and bring it back instead")
+    pid, prog = fg_of(t)
+    session = session_of_pid(pid)
+    if prog != "claude" or not session:
+        fail(f"{terminal} is not running a Claude session")
+    state = agent_state(t)
+    if state in ("working", "blocked") and not args.force:
+        fail(f"{terminal} is {'working' if state == 'working' else 'waiting on you'}; restart it when it is idle", 2)
+    t = save_and_check(terminal, t, args, "restarted", "restarting")
+    pid, prog = fg_of(t)
+    if prog != "claude" or session_of_pid(pid) != session:
+        fail(f"{terminal} no longer runs that session; not restarted")
+    argv = stored_argv((t.get("foreground") or {}).get("argv"), "claude-code")
+    flags, i = [], 0
+    while i < len(argv[1:]):
+        a = argv[1:][i]
+        if a in ("--resume", "-r", "--continue", "-c"):
+            i += 2 if a in ("--resume", "-r") else 1
+            continue
+        flags.append(a)
+        i += 1
+    # The record first: if the resume fails, the agent shows under Closed instead of vanishing.
+    key = f"{t['address']}@{t.get('created_ms') or 0}"
+    old = next((r for r in read_records() if r["key"] == key), None)
+    write_record(record_from(t, session=session, old=old))
+    for sig, wait in ((15, 30), (9, 10)):
+        try:
+            os.kill(int(pid), sig)
+        except (OSError, TypeError, ValueError):
+            pass
+        if wait_state(terminal, lambda x: fg_of(x)[1] in SHELLS, wait):
+            break
+    else:
+        fail(f"{terminal}: Claude did not end; nothing was resumed")
+    line = shlex.join(["claude", *flags, "--resume", session, RESTART_NOTE])
+    # Without our own terminal's variables, or hc wraps the line as a message from this agent.
+    plain = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET")}
+    typed = subprocess.run([real_hc(), "send", terminal, "--", line], capture_output=True, text=True, timeout=15, env=plain)
+    if typed.returncode != 0:
+        fail(f"{terminal}: could not type the resume ({(typed.stderr or typed.stdout).strip()[:200]}); "
+             f"it is listed under Closed")
+    back = wait_state(terminal, lambda x: fg_of(x)[1] == "claude" and session_of_pid(fg_of(x)[0]) == session, 60)
+    if not back:
+        fail(f"{terminal}: the resume did not start within 60 s; it is listed under Closed")
+    print(json.dumps({"restarted": terminal, "session": session, "pid": fg_of(back)[0]}))
 
 
 def resume_argv(rec):
@@ -1891,6 +1969,13 @@ def main():
     p.add_argument("key")
     p.add_argument("--force", action="store_true", help="even when its name runs a newer session")
     p.set_defaults(func=cmd_bring_back)
+
+    p = sub.add_parser("restart", help="save, then resume the same session in the same terminal (frees memory)")
+    p.add_argument("terminal_ref")
+    p.add_argument("--save", action="store_true", help="ask it to save its notes first and wait")
+    p.add_argument("--save-timeout", type=int, default=180)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_restart)
 
     p = sub.add_parser("preview", help="the last messages of a closed agent's conversation (json, for apps)")
     p.add_argument("key")
