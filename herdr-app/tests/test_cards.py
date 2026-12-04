@@ -1159,5 +1159,57 @@ class RelinkTests(unittest.TestCase):
         out = self.run_js(view, [{"id": "spNEW", "name": "Scratch", "machine": None}])
         self.assertEqual(out["hidden"], ["local/Scratch#spNEW"])
 
+
+class ForAppTests(unittest.TestCase):
+    """`cards json --app`: only the cards the app shows."""
+
+    def stamp(self, days):
+        return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+
+    def card(self, terminal, n, days=0, **extra):
+        return {"id": f"C-{n}", "terminal": terminal, "updated_at": self.stamp(days), "questions": [], "decisions": [], **extra}
+
+    def test_open_cards_of_running_agents_recent_ones_and_waiting_questions_stay(self):
+        q_open = {"n": 1, "state": "open"}
+        cards = {
+            "keep-running": self.card("t1", 1, days=2),
+            "drop-stale": self.card("t1", 2, days=4),
+            "drop-finished": self.card("t1", 3, days=2, status="Done"),
+            "keep-just-finished": self.card("t1", 4, days=0.5, done=True),
+            "drop-dismissed": self.card("t1", 5, days=0, dismissed=True),
+            "drop-dead-agent": self.card("t9", 6, days=2),
+            "keep-recent-dead-agent": self.card("t9", 7, days=0.2),
+            "keep-waiting": self.card("t9", 8, days=20, questions=[q_open]),
+        }
+        out = cards_mod().for_app({"cards": cards, "inbox": {}, "docs": {"t1": {"seq": 1}}}, {"t1"})
+        self.assertEqual(set(out["cards"]), {"keep-running", "keep-just-finished", "keep-recent-dead-agent", "keep-waiting"})
+        self.assertEqual(out["docs"], {"t1": {"seq": 1}})
+
+    def test_at_most_the_latest_cards_per_agent_plus_waiting_and_old_answers_trimmed(self):
+        many = {f"k{i}": self.card("t1", i, days=i / 100) for i in range(40)}
+        many["w"] = self.card("t1", 99, days=2.5, questions=[{"n": 1, "state": "open"}] + [{"n": i, "state": "sent"} for i in range(2, 9)],
+                              decisions=list(range(30)))
+        out = cards_mod().for_app({"cards": many}, {"t1"})["cards"]
+        self.assertEqual(len(out), cards.APP_PER_AGENT + 1)
+        self.assertIn("k0", out)
+        self.assertNotIn("k39", out)
+        self.assertEqual(len(out["w"]["questions"]), 1 + cards.APP_RESOLVED_KEPT)
+        self.assertEqual(out["w"]["decisions"], list(range(25, 30)))
+
+
+def cards_mod():
+    return cards
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed")
+class AppPollTests(unittest.TestCase):
+    def test_both_mods_ask_for_the_app_view_and_skip_unchanged_cards(self):
+        for mod in ("sheprd-sidebar", "sheprd-panel"):
+            with open(os.path.join(HERE, "..", "mods", mod, "main.js")) as handle:
+                js = handle.read()
+            self.assertIn('runCards(["json", "--app"], machine)', js)
+            self.assertIn("r.stdout === lastRaw.get(name) ? SAME", js)
+            self.assertNotIn('runCards(["json"], m.name)', js)
+
 if __name__ == "__main__":
     unittest.main()
