@@ -775,8 +775,58 @@ def cmd_evidence_image(args):
 # ---- app commands ---------------------------------------------------------
 
 
-def cmd_json(_args):
-    print(json.dumps(read_doc()))
+FINISHED = {"done", "cancelled", "canceled", "verified", "merged", "closed"}
+APP_RECENT_DAYS = 1      # a card nobody shows any more still appears this long after its last update
+APP_STALE_DAYS = 3       # a live agent's card untouched this long is not shown
+APP_PER_AGENT = 25       # open cards shown per agent, latest first (plus any with a waiting question)
+APP_RESOLVED_KEPT = 3    # answered questions shown per card
+APP_DECISIONS_KEPT = 5
+
+
+def for_app(doc, live_terminals):
+    """What the app shows of the document: the full one reached 2k cards (1.5 MB) on a busy
+    machine and every poll moved all of it through the app's shared state. A card stays when a
+    question in it waits for the user, or its agent runs and the card is open and not stale, or
+    it changed in the last day (so a card just finished, or left by a closed agent, still shows);
+    at most APP_PER_AGENT per agent besides those with a waiting question."""
+    out = dict(doc)
+    cards, kept = {}, []
+    for key, card in (doc.get("cards") or {}).items():
+        if card.get("dismissed"):
+            continue
+        questions = card.get("questions") or []
+        waiting = any(live(q) for q in questions)
+        finished = card.get("done") or str(card.get("status") or "").strip().lower() in FINISHED
+        age = age_days(card.get("updated_at"))
+        running = card.get("terminal") in live_terminals
+        if not (waiting or (running and not finished and age < APP_STALE_DAYS) or age < APP_RECENT_DAYS):
+            continue
+        resolved = [q for q in questions if not live(q)][-APP_RESOLVED_KEPT:]
+        kept.append((waiting, card.get("updated_at") or "", key, {**card,
+                      "questions": [q for q in questions if live(q) or any(q is r for r in resolved)],
+                      "decisions": (card.get("decisions") or [])[-APP_DECISIONS_KEPT:]}))
+    shown = {}
+    for waiting, _at, key, card in sorted(kept, key=lambda k: k[1], reverse=True):
+        n = shown.get(card.get("terminal"), 0)
+        if waiting or n < APP_PER_AGENT:
+            cards[key] = card
+            if not waiting:
+                shown[card.get("terminal")] = n + 1
+    out["cards"] = cards
+    return out
+
+
+def cmd_json(args):
+    core = Core()
+    try:
+        doc = load(core)[0]
+        if getattr(args, "app", False):
+            listed = core.call("terminal.list", {})
+            terms = listed if isinstance(listed, list) else listed.get("terminals", [])
+            doc = for_app(doc, {t.get("address") for t in terms if t.get("state", "live") == "live"})
+    finally:
+        core.close()
+    print(json.dumps(doc, separators=(",", ":")))
 
 
 def cmd_stage(args):
@@ -1832,7 +1882,8 @@ def main():
     p.add_argument("n", type=int, help="its number on the card, from 1")
     p.set_defaults(func=cmd_evidence_image)
 
-    p = sub.add_parser("json", help="the whole document (for apps)")
+    p = sub.add_parser("json", help="the whole document (--app: only what the app shows)")
+    p.add_argument("--app", action="store_true", help="drop finished, dismissed and stale cards and old answers")
     p.set_defaults(func=cmd_json)
 
     p = sub.add_parser("stage", help="stage an answer (for apps)")

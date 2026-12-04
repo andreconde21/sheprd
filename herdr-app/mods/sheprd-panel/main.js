@@ -38,6 +38,17 @@ async function runCards(args, on) {
   }
 }
 
+// `cards json --app`: only the cards the app shows (a busy machine's whole
+// document reached 2k cards, 1.5 MB, moved through shared state every poll);
+// a machine with an older `cards` answers plain `json`.
+const SAME = Symbol("same");
+const lastRaw = new Map();
+async function cardsJson(machine) {
+  const r = await runCards(["json", "--app"], machine);
+  if (r && r.code !== 0 && /unrecognized arguments|invalid choice|usage:/i.test(r.stderr ?? "")) return runCards(["json"], machine);
+  return r;
+}
+
 // Why a machine's cards could not be read: a line to show instead of an empty list.
 const cardsFailure = (r) => (r ? (r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n")[0].slice(0, 120) : "could not run it");
 
@@ -323,10 +334,10 @@ export default class SheprdPanel extends View {
         const got = await Promise.all(list.filter((m) => m.layout !== "unavailable").map(async (m) => {
           const name = m.name ?? "local";
           try {
-            const r = await runCards(["json"], m.name);
+            const r = await cardsJson(m.name);
             if (r && r.code === 0) {
               delete errs[name];
-              return [name, JSON.parse(r.stdout)];
+              return [name, r.stdout === lastRaw.get(name) ? SAME : (lastRaw.set(name, r.stdout), JSON.parse(r.stdout))];
             }
             errs[name] = cardsFailure(r); // not installed there, or the machine went away
           } catch {
@@ -334,9 +345,17 @@ export default class SheprdPanel extends View {
           }
           return null;
         }));
-        for (const entry of got) if (entry) docs[entry[0]] = entry[1];
-        setShared("sheprd.cards", docs);
-        setShared("sheprd.cards.rev", `${Date.now()}-${Math.random()}`);
+        let changed = false;
+        for (const entry of got) {
+          if (!entry || entry[1] === SAME) continue;
+          docs[entry[0]] = entry[1];
+          changed = true;
+        }
+        // Unchanged cards: no new revision, so no mod rebuilds its memo.
+        if (changed) {
+          setShared("sheprd.cards", docs);
+          setShared("sheprd.cards.rev", `${Date.now()}-${Math.random()}`);
+        }
         setShared("sheprd.cards.err", errs);
         if (full) setShared("sheprd.cards.at", Date.now());
       } finally {

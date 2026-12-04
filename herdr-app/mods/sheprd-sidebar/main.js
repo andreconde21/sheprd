@@ -254,8 +254,10 @@ function cardsByAddress() {
   return cardsMemo;
 }
 
-// Stores freshly loaded cards and a new revision, so every mod's memo rebuilds.
+// Stores freshly loaded cards and a new revision, so every mod's memo rebuilds;
+// nothing when no machine's cards changed (null).
 function storeCards(docs) {
+  if (!docs) return;
   setShared("sheprd.cards", docs);
   setShared("sheprd.cards.rev", `${Date.now()}-${Math.random()}`);
 }
@@ -280,6 +282,17 @@ async function runCards(args, on, timeout) {
   } catch {
     return first;
   }
+}
+
+// `cards json --app`: only the cards the app shows (a busy machine's whole
+// document reached 2k cards, 1.5 MB, moved through shared state every poll);
+// a machine with an older `cards` answers plain `json`.
+const SAME = Symbol("same");
+const lastRaw = new Map();
+async function cardsJson(machine) {
+  const r = await runCards(["json", "--app"], machine);
+  if (r && r.code !== 0 && /unrecognized arguments|invalid choice|usage:/i.test(r.stderr ?? "")) return runCards(["json"], machine);
+  return r;
 }
 
 // ---- closed agents -------------------------------------------------------------
@@ -418,14 +431,15 @@ async function fetchCards(list) {
   const docs = { .../** @type {object} */ (shared("sheprd.cards") ?? {}) };
   const errs = { .../** @type {object} */ (shared("sheprd.cards.err") ?? {}) };
   const present = new Set(machines().map((m) => m.name ?? "local"));
-  for (const key of Object.keys(docs)) if (!present.has(key)) delete docs[key];
+  let changed = false;
+  for (const key of Object.keys(docs)) if (!present.has(key)) { delete docs[key]; changed = true; }
   const got = await Promise.all(list.filter((m) => m.layout !== "unavailable").map(async (m) => {
     const name = m.name ?? "local";
     try {
-      const r = await runCards(["json"], m.name);
+      const r = await cardsJson(m.name);
       if (r && r.code === 0) {
         delete errs[name];
-        return [name, JSON.parse(r.stdout)];
+        return [name, r.stdout === lastRaw.get(name) ? SAME : (lastRaw.set(name, r.stdout), JSON.parse(r.stdout))];
       }
       errs[name] = cardsFailure(r); // not installed there, or the machine went away
     } catch {
@@ -433,9 +447,13 @@ async function fetchCards(list) {
     }
     return null;
   }));
-  for (const entry of got) if (entry) docs[entry[0]] = entry[1];
+  for (const entry of got) {
+    if (!entry || entry[1] === SAME) continue;
+    docs[entry[0]] = entry[1];
+    changed = true;
+  }
   setShared("sheprd.cards.err", errs);
-  return docs;
+  return changed ? docs : null;
 }
 
 function find(node, id) {
