@@ -225,32 +225,37 @@ function openNew(project, space = null) {
   openOverlay({ mod: "sheprd-sidebar", kind: "dialog", frame: "none", width: 380, height, props: { newIn: { project, space, agents: agentsOn } } });
 }
 
-// Cards of every machine, by agent address (`t7` here, `dev/t7` elsewhere),
-// with what a row shows of them: open questions, summary and ticket. Rebuilt
-// only when a load stores new cards (sheprd.cards.rev): team agents keep ~2k
-// cards (1 MB) per machine, too many to walk on every render (renders that
-// ran over the host's budget showed "This view could not be re-rendered").
-let cardsMemo = { rev: undefined, byAddress: new Map(), info: new Map() };
-function cardsByAddress() {
-  const rev = shared("sheprd.cards.rev");
-  if (rev != null && rev === cardsMemo.rev) return cardsMemo;
+// What a row shows of each agent's cards (open questions, summary, ticket), by
+// address (`t7` here, `dev/t7` elsewhere). Worked out when a load stores new
+// cards, outside render, and kept small in "sheprd.cards.info": walking every
+// card inside render ran past the host's script deadline, the half-built memo
+// was thrown away, and every later render started over and was cut off too
+// ("This view could not be re-rendered … interrupted", frozen for good).
+function cardsInfo(docs) {
   const byAddress = new Map();
-  for (const [machine, doc] of Object.entries(/** @type {Record<string, any>} */ (shared("sheprd.cards") ?? {}))) {
+  for (const [machine, doc] of Object.entries(/** @type {Record<string, any>} */ (docs ?? {}))) {
     for (const card of Object.values(doc?.cards ?? {})) {
       const address = machine === "local" ? card.terminal : `${machine}/${card.terminal}`;
       if (!byAddress.has(address)) byAddress.set(address, []);
       byAddress.get(address).push(card);
     }
   }
-  const info = new Map();
+  const info = {};
   for (const [address, cards] of byAddress) {
     const summary = cards.find((c) => !c.dismissed && c.summary)?.summary;
     // The ticket it works on: its open card with a ticket id, latest first.
     const ticket = cards.filter((c) => !c.dismissed && !c.done && TICKET.test(c.id))
       .sort((x, y) => String(y.updated_at ?? "").localeCompare(String(x.updated_at ?? "")))[0];
-    info.set(address, { questions: openQuestions(cards).length, summary, ticket: ticket ? { id: ticket.id, title: ticket.title ?? "" } : null });
+    info[address] = { questions: openQuestions(cards).length, summary, ticket: ticket ? { id: ticket.id, title: ticket.title ?? "" } : null };
   }
-  cardsMemo = { rev, byAddress, info };
+  return info;
+}
+
+let cardsMemo = { rev: undefined, info: new Map() };
+function cardsByAddress() {
+  const rev = shared("sheprd.cards.rev");
+  if (rev != null && rev === cardsMemo.rev) return cardsMemo;
+  cardsMemo = { rev, info: new Map(Object.entries(/** @type {object} */ (shared("sheprd.cards.info") ?? {}))) };
   return cardsMemo;
 }
 
@@ -259,6 +264,7 @@ function cardsByAddress() {
 function storeCards(docs) {
   if (!docs) return;
   setShared("sheprd.cards", docs);
+  setShared("sheprd.cards.info", cardsInfo(docs));
   setShared("sheprd.cards.rev", `${Date.now()}-${Math.random()}`);
 }
 
@@ -330,15 +336,16 @@ async function fetchClosed(list) {
 
 // Closed agents with their place: the live space their label names, else the
 // project whose members still name that space, else what was recorded at close.
-function closedRows(projects) {
-  const bySpace = new Map(spaces().map((x) => [x.id, x]));
+function closedRows(projects, all = spaces()) {
+  const bySpace = new Map(all.map((x) => [x.id, x]));
+  const members = projects.flatMap((x) => (x.members ?? []).map((m) => [x.name, m]));
   const rows = [];
   for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {}))) {
     for (const rec of list ?? []) {
       const raw = rec.labels?.["herdr.space"];
       const id = raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null;
       const space = id ? bySpace.get(id) : null;
-      const member = id ? projects.flatMap((x) => (x.members ?? []).map((m) => [x.name, m])).find(([, m]) => m.endsWith(`#${id}`)) : null;
+      const member = id ? members.find(([, m]) => m.endsWith(`#${id}`)) : null;
       // Imported from history (`cards import-sessions`): no space ever held it, so its folder decides.
       const byFolder = () => projectOf({ id: null, machine: machine === "local" ? null : machine, name: "", folder: rec.cwd ?? "" }, projects)?.name;
       const project = (space ? projectOf(space, projects)?.name : null) ?? member?.[0] ?? rec.project ?? byFolder() ?? null;
@@ -1290,11 +1297,20 @@ export default class SheprdSidebar extends View {
       saveMarks((x) => ({ ...x, marked: [...x.marked, ...fresh.filter((a) => !x.marked.includes(a))] }));
     }
     const m = marks();
-    const spaceById = new Map(spaces().map((s) => [s.id, s]));
+    const allSpaces = spaces();
+    const spaceById = new Map(allSpaces.map((s) => [s.id, s]));
+    // A space's project, worked out once per render: rows, groupings and the
+    // closed list all ask, and each ask walks every project's members.
+    const projectBySpace = new Map();
+    const projectFor = (space) => {
+      if (!space) return null;
+      if (!projectBySpace.has(space.id)) projectBySpace.set(space.id, projectOf(space, v.projects));
+      return projectBySpace.get(space.id);
+    };
     this.attend(all, spaceById);
     this.welcomeBack(all, spaceById, v.projects);
     if ((shared("sheprd.closed.refresh") ?? 0) > (this.closedAt ?? 0)) this.loadClosed(cx);
-    const crows = closedRows(v.projects);
+    const crows = closedRows(v.projects, allSpaces);
     const closing = new Set(/** @type {string[]} */ (shared("sheprd.closing") ?? []));
     const cards = cardsByAddress();
     const dismissed = new Set(m.dismissed);
@@ -1314,7 +1330,13 @@ export default class SheprdSidebar extends View {
         const dot = a.status === "done" && isDismissed ? "idle" : a.status === "idle" && m.unread.includes(a.address) ? "done" : a.status;
         return { a, space, dot, key: spaceKey(space), questions, needs, summary: c?.summary, ticket: c?.ticket ?? null, name: hcName.get(a.address), marked: m.marked.includes(a.address), highlighted: m.highlighted.includes(a.address), rank: needs ? Math.max(RANK[a.status] ?? 0, 3) : RANK[a.status] ?? 0 };
       });
-    const rows = everyRow.filter((r) => !isHiddenSpace(r.space, v.hidden));
+    const hiddenBySpace = new Map();
+    const hiddenSpace = (space) => {
+      if (!space) return false;
+      if (!hiddenBySpace.has(space.id)) hiddenBySpace.set(space.id, isHiddenSpace(space, v.hidden));
+      return hiddenBySpace.get(space.id);
+    };
+    const rows = everyRow.filter((r) => !hiddenSpace(r.space));
 
     const counts = {
       "needs-you": rows.filter((r) => r.needs).length,
@@ -1338,8 +1360,8 @@ export default class SheprdSidebar extends View {
     // Inside a project: Needs you by urgency, then latest change (a held row
     // keeps the place it had when opened). Every other view, and the rail, in
     // the spaces' own order, so reading or a state change never moves a row.
-    const spaceAt = new Map(spaces().map((s, i) => [s.id, i]));
-    const tabAt = new Map(spaces().flatMap((s) => (s.tabs ?? []).map((x, i) => [x.id, i])));
+    const spaceAt = new Map(allSpaces.map((s, i) => [s.id, i]));
+    const tabAt = new Map(allSpaces.flatMap((s) => (s.tabs ?? []).map((x, i) => [x.id, i])));
     const fixed = (x, y) => (spaceAt.get(x.a.space) ?? 1e9) - (spaceAt.get(y.a.space) ?? 1e9)
       || (tabAt.get(x.a.tab) ?? 1e9) - (tabAt.get(y.a.tab) ?? 1e9)
       || x.a.address.localeCompare(y.a.address, undefined, { numeric: true });
@@ -1357,7 +1379,7 @@ export default class SheprdSidebar extends View {
     const grouped = (source, sort) => {
       const groups = new Map(order.map((x) => [x.name, { project: x, rows: [] }]));
       const other = { project: { name: "Other", collapsed: v.other_collapsed }, rows: [], other: true };
-      for (const r of source) (groups.get(projectOf(r.space, v.projects)?.name)?.rows ?? other.rows).push(r);
+      for (const r of source) (groups.get(projectFor(r.space)?.name)?.rows ?? other.rows).push(r);
       const out = [...groups.values(), other].filter((g) => g.rows.length > 0);
       for (const g of out) g.rows.sort(sort === fixed ? ordered(g) : sort);
       return out;
