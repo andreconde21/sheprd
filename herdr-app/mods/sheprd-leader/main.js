@@ -60,6 +60,14 @@ function nextNeedingYou() {
   run("pane.focus", { pane: next.pane });
 }
 
+// Offload / resume the focused agent: the sidebar takes the request (it asks
+// first when the agent is working, and knows where an offloaded one was).
+function requestSidebar(kind) {
+  const f = focused();
+  const address = kind === "offload" ? f?.agent : f?.agent ?? f?.terminal;
+  if (address) setShared("sheprd.request", { [kind]: address, at: Date.now() });
+}
+
 // A canned reply typed into the focused agent, as if sent from its prompt.
 function reply(text) {
   const address = focused()?.agent;
@@ -152,6 +160,8 @@ const GROUPS = [
   ["Agents and app", [
     ["u", "next needing you", nextNeedingYou],
     ["m", "mark / unmark ★", toggleMark],
+    ["O", "offload agent (keeps its row)", () => requestSidebar("offload")],
+    ["Y", "resume offloaded agent", () => requestSidebar("resume")],
     ["w", "Work panel", toggleWork],
     ["d", "agent work / codes", () => setShared("sheprd.info", !shared("sheprd.info"))],
     ["a", "next agent", () => run("agent.next")],

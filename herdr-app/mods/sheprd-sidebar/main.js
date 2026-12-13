@@ -14,7 +14,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { agents, terminals, spaces, machines, panes, run, theme, shared, setShared, openOverlay, closeOverlay, props, exec, layout, window, playSound, knownAgents, notify } from "herdr";
+import { agents, terminals, spaces, machines, panes, run, theme, shared, setShared, openOverlay, closeOverlay, props, exec, layout, window, playSound, knownAgents, notify, focused } from "herdr";
 
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // Each filter's label, and the shorter one for a narrow sidebar.
@@ -192,7 +192,7 @@ function relink() {
 // The agent menu's height: room for every project (28 px a line, plus mark,
 // read, hide, the divider, the label, Other and New project), capped so a long
 // list scrolls instead of leaving the window.
-const MENU_FIXED = 7 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, close, divider, label, padding
+const MENU_FIXED = 8 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, offload, close, divider, label, padding
 const menuHeight = (projects) => Math.min(MENU_FIXED + 28 * (projects + 3), 560);
 
 // Where a new tab or space can go for a project (null: Other): a tab in each of
@@ -345,20 +345,26 @@ function closedWhen(rec, now) {
 }
 const openPreview = (row) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 640, height: 560, props: { preview: row } });
 
+// Each machine's closed agents and offloaded ones (`cards offload`), from one
+// `cards closed --json`; a machine that fails keeps its last lists.
 async function fetchClosed(list) {
   const out = { .../** @type {object} */ (shared("sheprd.closed") ?? {}) };
+  const off = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
   const present = new Set(machines().map((m) => m.name ?? "local"));
   for (const key of Object.keys(out)) if (!present.has(key)) delete out[key];
+  for (const key of Object.keys(off)) if (!present.has(key)) delete off[key];
   await Promise.all(list.filter((m) => m.layout !== "unavailable").map(async (m) => {
     const r = await runCards(["closed", "--json"], m.name).catch(() => null);
     if (!r || r.code !== 0) return; // older cards there, or unreachable: keep the last list
     try {
-      out[m.name ?? "local"] = JSON.parse(r.stdout).agents ?? [];
+      const got = JSON.parse(r.stdout);
+      out[m.name ?? "local"] = got.agents ?? [];
+      off[m.name ?? "local"] = got.offloaded ?? [];
     } catch {
       // unreadable: keep the last list
     }
   }));
-  return out;
+  return { closed: out, offloaded: off };
 }
 
 // Closed agents with their place: the live space their label names, else the
@@ -409,7 +415,12 @@ function dropClosed(row) {
   setShared("sheprd.closed", all);
 }
 
-const firstLine = (r) => (r ? (r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").pop().replace(/^cards: /, "").slice(0, 160) : "could not run cards");
+const firstLine = (r) => {
+  if (!r) return "could not run cards";
+  const text = (r.stderr || r.stdout || `exit ${r.code}`).trim();
+  if (/invalid choice/.test(text)) return "cards on that machine is older: run git pull && herdr-app/install.sh there";
+  return text.split("\n").pop().replace(/^cards: /, "").slice(0, 160);
+};
 
 function bringBack(row) {
   const id = closedId(row);
@@ -465,6 +476,128 @@ function closeAgent(address, space, tabName, project) {
 }
 
 // What to run by hand for a resumable closed agent: on its machine, in its folder.
+// ---- offloaded agents -----------------------------------------------------------
+// Offload ends an agent's Claude process to free its memory and keeps its row
+// where it was, greyed ("offloaded"); Resume brings the same session back, in
+// the same terminal when its shell is still there (`cards offload`/`resume` on
+// its machine, which agents can call too). Offloaded rows count as no agent.
+
+const splitAddress = (address) => {
+  const at = address.indexOf("/");
+  return at >= 0 ? { machine: address.slice(0, at), terminal: address.slice(at + 1) } : { machine: undefined, terminal: address };
+};
+const ghostAddress = (machine, rec) => (machine === "local" ? rec.terminal : `${machine}/${rec.terminal}`);
+const ghostId = (row) => `${row.machine}:${row.rec.key}`;
+
+// The offloaded agents as rows of the list: an agent-like record built from where
+// it was (its space and tab labels), so it sorts into the same place.
+function ghostAgents(offloaded, live) {
+  const out = [];
+  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (offloaded ?? {}))) {
+    for (const rec of list ?? []) {
+      const address = ghostAddress(machine, rec);
+      if (live.has(address)) continue; // running again
+      const on = (raw) => (raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null);
+      const o = rec.offload ?? {};
+      out.push({
+        address, pane: null, space: on(rec.labels?.["herdr.space"]), space_name: o.space_name ?? "",
+        tab: on(rec.labels?.["herdr.tab"]), tab_index: o.tab_index ?? 1e6, tab_name: o.tab_name ?? "",
+        status: "offloaded", since: null, app: rec.app ?? "claude-code", program: { name: "claude" },
+        title: o.title ?? rec.title ?? "", pane_name: null, seq: 0, pinned: false, focused: false,
+        offloaded: { machine, rec },
+      });
+    }
+  }
+  return out;
+}
+
+function busyOffload(address, on) {
+  const now = new Set(/** @type {string[]} */ (shared("sheprd.offloading") ?? []));
+  if (on) now.add(address);
+  else now.delete(address);
+  setShared("sheprd.offloading", [...now]);
+}
+
+// Asks first when the agent is working or waiting on you (or runs jobs an end
+// would stop); otherwise offloads at once.
+function requestOffload(address) {
+  const a = agents().find((x) => x.address === address);
+  if (!a) return;
+  if (a.status === "working" || a.status === "blocked") {
+    return openConfirmOffload(address, a.status === "working" ? "is working: offloading stops its current turn." : "is waiting on you.");
+  }
+  offloadAgent(address, false);
+}
+
+const openConfirmOffload = (address, reason) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 400, height: 190, props: { offload: { address, reason } } });
+
+function offloadAgent(address, force) {
+  const offloading = /** @type {string[]} */ (shared("sheprd.offloading") ?? []);
+  if (offloading.includes(address)) return;
+  const a = agents().find((x) => x.address === address);
+  const space = a ? spaces().find((s) => s.id === a.space) : null;
+  const v = view();
+  const project = space ? projectOf(space, v.projects) : null;
+  const { machine, terminal } = splitAddress(address);
+  const args = ["offload", terminal];
+  if (force) args.push("--force");
+  if (a?.tab_name && !/^\d+$/.test(a.tab_name)) args.push("--tab-name", a.tab_name);
+  if (space?.name) args.push("--space-name", space.name);
+  if (project) args.push("--project", project.name);
+  if (Number.isInteger(a?.tab_index)) args.push("--tab-index", String(a.tab_index));
+  const order = project?.order?.indexOf(address) ?? -1;
+  if (order >= 0) args.push("--order", String(order));
+  busyOffload(address, true);
+  runCards(args, machine, 120000).then((r) => {
+    busyOffload(address, false);
+    if (r && (r.code === 2 || r.code === 3)) return openConfirmOffload(address, `${firstLine(r)}.`.replace(/; offload it anyway with --force\.$/, "."));
+    if (!r || r.code !== 0) return notify({ title: "Not offloaded", body: firstLine(r), level: "warning" });
+    setShared("sheprd.closed.refresh", Date.now());
+  }, () => busyOffload(address, false));
+}
+
+// Resume: the same session in its own terminal when it is still there, else a
+// new tab in its space, with its tab name, project and place in the list.
+function resumeOffloaded(row) {
+  const id = ghostId(row);
+  const address = ghostAddress(row.machine, row.rec);
+  if (/** @type {string[]} */ ((shared("sheprd.offloading") ?? [])).includes(address)) return;
+  busyOffload(address, true);
+  runCards(["resume", row.rec.key], machineOf(row.machine), 120000).then((r) => {
+    busyOffload(address, false);
+    if (!r || r.code !== 0) return notify({ title: "Not resumed", body: firstLine(r), level: "warning" });
+    let out = {};
+    try {
+      out = JSON.parse(r.stdout);
+    } catch {
+      // resumed; nothing more to place
+    }
+    const all = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
+    all[row.machine] = (all[row.machine] ?? []).filter((x) => x.key !== row.rec.key);
+    setShared("sheprd.offloaded", all);
+    if (out.resumed && !out.in_place) {
+      // A new terminal: it takes the old one's place in its project's order, its tab name and project.
+      const fresh = row.machine === "local" ? out.resumed : `${row.machine}/${out.resumed}`;
+      saveView({ projects: view().projects.map((x) => (x.order?.includes(address) ? { ...x, order: x.order.map((k) => (k === address ? fresh : k)) } : x)) });
+      const back = /** @type {any[]} */ (shared("sheprd.back") ?? []);
+      setShared("sheprd.back", [...back, { address: fresh, tab: row.rec.offload?.tab_name ?? null, project: row.rec.offload?.project ?? null, at: Date.now() }]);
+    }
+    setShared("sheprd.closed.refresh", Date.now());
+  }, () => busyOffload(address, false));
+  return id;
+}
+
+function forgetOffloaded(row) {
+  runCards(["forget", row.rec.key], machineOf(row.machine)).then((r) => {
+    if (r?.code !== 0) return notify({ title: "Could not delete it", body: firstLine(r), level: "error" });
+    const all = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
+    all[row.machine] = (all[row.machine] ?? []).filter((x) => x.key !== row.rec.key);
+    setShared("sheprd.offloaded", all);
+  }, () => {});
+}
+
+const openOffloaded = (row) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 640, height: 560, props: { offloaded: { machine: row.machine, rec: row.rec } } });
+
 function resumeCommand(rec) {
   const q = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
   return `${rec.cwd ? `cd ${q(rec.cwd)} && ` : ""}claude --resume ${rec.session}`;
@@ -583,6 +716,8 @@ export default class SheprdSidebar extends View {
     if (p.newProject) return this.initPrompt(cx);
     if (p.newIn) return this.initNew(cx);
     if (p.preview) return this.initPreview(cx);
+    if (p.offloaded) return this.initOffloaded(cx);
+    if (p.offload) return this.initConfirmOffload(cx);
     if (p.menu) return;
     this.folded = new Set();
     this.showHidden = localStorage.getItem("showHidden") === "1";
@@ -691,7 +826,9 @@ export default class SheprdSidebar extends View {
     this.closedAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        setShared("sheprd.closed", await fetchClosed(machines()));
+        const got = await fetchClosed(machines());
+        setShared("sheprd.closed", got.closed);
+        setShared("sheprd.offloaded", got.offloaded);
       } finally {
         this.loadingClosed = false;
       }
@@ -822,6 +959,154 @@ export default class SheprdSidebar extends View {
         .child(div().flex_1())
         .child(button("pv-close", "Close", () => {}))
         .when(!rec.superseded, (el) => el.child(button("pv-back", "Bring back", () => bringBack(row), true))));
+  }
+
+  // ---- offloaded agents -----------------------------------------------------
+
+  // Requests from the leader keys (ctrl+space O offload, Y resume), which run in
+  // another mod: taken once, by the list.
+  takeRequests() {
+    const req = /** @type {any} */ (shared("sheprd.request"));
+    if (!req || req.at <= (this.requestAt ?? 0)) return;
+    this.requestAt = req.at;
+    setShared("sheprd.request", null);
+    if (req.offload) return requestOffload(req.offload);
+    if (req.resume) {
+      for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.offloaded") ?? {}))) {
+        const rec = (list ?? []).find((x) => ghostAddress(machine, x) === req.resume);
+        if (rec) return resumeOffloaded({ machine, rec });
+      }
+    }
+  }
+
+  // Greyed, where it was: the name, its space under it, "offloaded" in the
+  // age's place. Click: what it last said, and Resume; right-click: the menu.
+  ghostRow(t, r, busy, detailed) {
+    const a = r.a;
+    const ghost = { machine: a.offloaded.machine, rec: a.offloaded.rec };
+    const machine = a.address.includes("/") ? machineTag(a.address.split("/")[0]) : "";
+    const space = a.space_name || a.tab_name || r.space?.name || a.address;
+    const label = r.name || r.summary || a.title || space;
+    const at = Date.parse(ghost.rec.offloaded_at ?? "");
+    const ago = Number.isFinite(at) ? ` ${duration(Date.now() - at)} ago` : "";
+    const marker = div().flex_none().text_size(10.5).text_color(t.dim).child(busy ? "…" : "offloaded");
+    const dot = div().size(7).mx(3).flex_none().rounded(4).border(1).border_color(t.dim);
+    const base = h_flex().id(`og-${a.address}`).px(8).flex_none().rounded(8).items_center().gap(8)
+      .opacity(busy ? 0.35 : 0.6).cursor_pointer().hover((s) => s.bg(t.hover).opacity(0.9))
+      .when(r.highlighted, (el) => el.border_l_2().border_color(HIGHLIGHT))
+      .tooltip(`${label} — offloaded${ago}: its process ended to free memory.\nClick: what it last said, and Resume.`)
+      .on_click(() => openOffloaded(ghost))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 240, height: 4 * 28 + 10, props: { menu: { offloaded: ghost, address: a.address } } });
+      });
+    if (!detailed) {
+      return base.h(28).child(dot)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+        .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
+        .child(marker);
+    }
+    return base.py(4).items_start()
+      .child(div().pt(3).flex_none().child(dot))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+          .child(marker))
+        .child(h_flex().gap(4).min_w(0).text_size(11).text_color(t.dim)
+          .when(Boolean(r.ticket), (el) => el.child(div().flex_none().child(r.ticket.id)).child(div().flex_none().child("·")))
+          .child(div().flex_1().min_w(0).truncate().child(machine ? `${space} · ${machine}` : space))));
+  }
+
+  // The dialog of an offloaded agent: what it last said (saved when it was
+  // offloaded), its last screen lines, and Resume (Enter).
+  initOffloaded(cx) {
+    const { machine, rec } = props().offloaded;
+    this.saved = { loading: true, messages: [], screen: null, error: null };
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      const r = await runCards(["preview", rec.key, "--messages", "12"], machineOf(machine), 20000);
+      try {
+        if (r?.code !== 0) throw new Error(firstLine(r) || "could not read it");
+        const got = JSON.parse(r.stdout);
+        this.saved = { loading: false, messages: got.messages ?? [], screen: got.screen ?? null, error: null };
+      } catch (err) {
+        this.saved = { loading: false, messages: [], screen: null, error: String(err?.message ?? err) };
+      }
+      cx.notify();
+    });
+  }
+
+  offloadedView(t) {
+    const p = props();
+    const ghost = p.offloaded;
+    const rec = ghost.rec;
+    const sv = this.saved ?? { loading: true, messages: [] };
+    const o = rec.offload ?? {};
+    const at = Date.parse(rec.offloaded_at ?? "");
+    const meta = [o.project ?? null, o.space_name || null, o.tab_name || null, Number.isFinite(at) ? `offloaded ${duration(Date.now() - at)} ago` : "offloaded",
+      ghost.machine !== "local" ? machineTag(ghost.machine) : null].filter(Boolean).join(" · ");
+    const fence = (text) => "```\n" + String(text).replace(/```/g, "ˋˋˋ") + "\n```";
+    const body = sv.loading ? "_Reading what it saved…_"
+      : sv.error ? `_${sv.error}_`
+      : [sv.messages.length ? sv.messages.map((m) => `**${m.role === "you" ? "You" : "Claude"}**\n\n${m.text}`).join("\n\n---\n\n") : "_No messages saved._",
+        sv.screen ? `**Its last screen lines**\n\n${fence(sv.screen)}` : ""].filter(Boolean).join("\n\n---\n\n");
+    const close = () => closeOverlay(p.overlay);
+    const resume = () => { close(); resumeOffloaded(ghost); };
+    const where = rec.in_place_alive ? "in its own terminal and tab" : "in a new tab of its space";
+    const button = (id, label, action) => div().id(id).px(12).h(30).flex().items_center().rounded(7).cursor_pointer()
+      .bg(t.raised).hover((s) => s.bg(t.hover)).on_click(() => { close(); action(); }).child(label);
+    return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.8)
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "enter") resume();
+        if (e.key === "escape") close();
+      })
+      .child(v_flex().gap(2).flex_none()
+        .child(div().text_size(14).font_semibold().truncate().child(rec.name || o.title || rec.title || rec.terminal))
+        .child(div().text_size(11.5).text_color(t.dim).truncate().child(meta)))
+      .child(v_flex().id("og-body").flex_1().min_h(0).overflow_y_scrollbar().child(TextView.markdown(`og-${ghostId(ghost)}`, body).selectable(true)))
+      // The big one: the same session, back where it was.
+      .child(div().id("og-resume").h(44).flex_none().rounded(9).flex().items_center().justify_center().gap(8).cursor_pointer()
+        .bg(t.solid).text_color(t.solid_foreground).text_size(14).font_semibold()
+        .tooltip(`The same Claude session, ${where} (Enter)`)
+        .on_click(resume)
+        .child(div().child("Resume"))
+        .child(div().text_size(11).font_normal().opacity(0.8).child(where)))
+      .child(h_flex().gap(8).flex_none().items_center()
+        .child(button("og-forget", "Delete it", () => forgetOffloaded(ghost)))
+        .child(div().flex_1())
+        .child(button("og-close", "Close", () => {})));
+  }
+
+  // Offload asks first when the agent works, waits on you or runs jobs.
+  initConfirmOffload(cx) {
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  confirmOffloadView(t) {
+    const p = props();
+    const { address, reason } = p.offload;
+    const a = agents().find((x) => x.address === address);
+    const name = (this.hcNames ?? hcNames()).get(address) || a?.title || a?.space_name || address;
+    const close = () => closeOverlay(p.overlay);
+    const go = () => { close(); offloadAgent(address, true); };
+    const button = (id, label, action, primary) => div().id(id).px(14).h(32).flex().items_center().rounded(7).cursor_pointer()
+      .bg(primary ? t.solid : t.raised).when(primary, (el) => el.text_color(t.solid_foreground)).on_click(action).child(label);
+    return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "enter") go();
+        if (e.key === "escape") close();
+      })
+      .child(div().text_size(14).font_semibold().truncate().child(`Offload ${name}?`))
+      .child(div().text_color(t.muted).child(`It ${reason} Its row stays where it is; Resume brings the same session back.`))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).flex_none().items_center()
+        .child(div().flex_1())
+        .child(button("ofc-cancel", "Cancel", close))
+        .child(button("ofc-go", "Offload anyway", go, true)));
   }
 
   // sheprd-doc: an agent recorded a document to show (`cards doc`). Each new one
@@ -1059,6 +1344,14 @@ export default class SheprdSidebar extends View {
         .when(at >= 0 && at < peers.length - 1, (el) => el.child(item("m-down", "Move down", () => moveProject(name, peers[at + 1], true))))
         .when(at >= 0 && at < peers.length - 2, (el) => el.child(item("m-bottom", "Move to bottom", () => moveProject(name, peers[peers.length - 1], true))));
     }
+    if (p.menu.offloaded) {
+      const ghost = p.menu.offloaded;
+      return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+        .child(item("m-resume", "Resume", () => resumeOffloaded(ghost)))
+        .child(item("m-read", "What it last said…", () => openOffloaded(ghost)))
+        .child(item("m-cmd", "Copy resume command", () => copyText(resumeCommand(ghost.rec), "the resume command")))
+        .child(item("m-forget", "Delete it", () => forgetOffloaded(ghost), true));
+    }
     if (p.menu.closed) {
       const row = p.menu.closed;
       // Superseded: its name runs a newer session now; resuming this one would act on old state.
@@ -1086,6 +1379,7 @@ export default class SheprdSidebar extends View {
       .child(isHidden
         ? item("m-unhide", "Unhide this space", unhide)
         : item("m-hide", "Hide this space", () => space && saveView({ hidden: [...view().hidden, spaceRef(space)] }), true))
+      .when(agents().find((x) => x.address === address)?.app === "claude-code", (el) => el.child(item("m-offload", "Offload: end it, keep its row (ctrl+space O)", () => requestOffload(address))))
       .child(item("m-close", "Close, keep for later", () => {
         const a = agents().find((x) => x.address === address);
         closeAgent(address, space, a?.tab_name, space ? projectOf(space, projects)?.name ?? null : null);
@@ -1118,6 +1412,7 @@ export default class SheprdSidebar extends View {
     const team = g.rows.filter((r) => !r.highlighted);
     const open = this.teamOpen.has(name);
     const needs = team.filter((r) => r.needs).length;
+    const live = team.filter((r) => !r.offloaded).length;
     const top = team.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
     const line = h_flex().id(`tm-${name}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
       .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1132,7 +1427,7 @@ export default class SheprdSidebar extends View {
         cx.notify();
       })
       .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10).flex_none())
-      .child(div().flex_none().child(`${team.length} agent${team.length === 1 ? "" : "s"}`))
+      .child(div().flex_none().child(`${live} agent${live === 1 ? "" : "s"}`))
       .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
       .child(div().flex_1())
       .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0)));
@@ -1330,6 +1625,8 @@ export default class SheprdSidebar extends View {
     if (p.newProject) return this.promptView(t);
     if (p.newIn) return this.newView(t);
     if (p.preview) return this.previewView(t);
+    if (p.offloaded) return this.offloadedView(t);
+    if (p.offload) return this.confirmOffloadView(t);
     if (p.menu) return this.menuView(t);
 
     const now = Date.now();
@@ -1346,6 +1643,7 @@ export default class SheprdSidebar extends View {
     };
     const left = () => skipped;
     this.join(now);
+    this.takeRequests();
     const v = view();
     const all = agents();
     const fresh = this.track(all, now);
@@ -1371,7 +1669,7 @@ export default class SheprdSidebar extends View {
     const closed = /** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {});
     const closedCount = Object.values(closed).reduce((n, list) => n + (list?.length ?? 0), 0);
     const crows = this.showClosed && closedCount ? closedRowsCached(v.projects, allSpaces, closed) : [];
-    const closing = new Set(/** @type {string[]} */ (shared("sheprd.closing") ?? []));
+    const closing = new Set([.../** @type {string[]} */ (shared("sheprd.closing") ?? []), .../** @type {string[]} */ (shared("sheprd.offloading") ?? [])]);
     const cards = cardsByAddress();
     const dismissed = new Set(m.dismissed);
 
@@ -1399,6 +1697,14 @@ export default class SheprdSidebar extends View {
       return hiddenBySpace.get(space.id);
     };
     const rows = everyRow.filter((r) => !hiddenSpace(r.space));
+    // Offloaded agents: in their old place, in All (and Marked when marked),
+    // counted nowhere.
+    const liveAddresses = new Set(all.map((a) => a.address));
+    const ghosts = ghostAgents(shared("sheprd.offloaded"), liveAddresses).map((a) => {
+      const space = spaceById.get(a.space);
+      const c = cards.info.get(a.address);
+      return { a, space, dot: "offloaded", key: spaceKey(space), questions: 0, needs: false, summary: c?.summary, ticket: c?.ticket ?? null, name: a.offloaded.rec.name, marked: m.marked.includes(a.address), highlighted: m.highlighted.includes(a.address), rank: -1, offloaded: a.offloaded };
+    }).filter((r) => !hiddenSpace(r.space));
 
     const counts = {
       "needs-you": rows.filter((r) => r.needs).length,
@@ -1410,7 +1716,8 @@ export default class SheprdSidebar extends View {
     // next one is opened, so working down the queue never jumps.
     const held = v.filter === "needs-you" ? this.held : null;
     for (const r of rows) r.held = held?.address === r.a.address && !r.needs;
-    const shown = rows.filter((r) => {
+    const shown = [...rows, ...ghosts].filter((r) => {
+      if (r.offloaded && v.filter !== "all" && !(v.filter === "marked" && r.marked)) return false;
       if (v.filter === "needs-you" && !r.needs && !r.held) return false;
       if (v.filter === "working" && r.a.status !== "working") return false;
       if (v.filter === "marked" && !r.marked) return false;
@@ -1425,7 +1732,8 @@ export default class SheprdSidebar extends View {
     const spaceAt = new Map(allSpaces.map((s, i) => [s.id, i]));
     const tabAt = new Map(allSpaces.flatMap((s) => (s.tabs ?? []).map((x, i) => [x.id, i])));
     const fixed = (x, y) => (spaceAt.get(x.a.space) ?? 1e9) - (spaceAt.get(y.a.space) ?? 1e9)
-      || (tabAt.get(x.a.tab) ?? 1e9) - (tabAt.get(y.a.tab) ?? 1e9)
+      // An offloaded agent whose tab is gone: where its tab was.
+      || (tabAt.get(x.a.tab) ?? x.a.tab_index ?? 1e9) - (tabAt.get(y.a.tab) ?? y.a.tab_index ?? 1e9)
       || x.a.address.localeCompare(y.a.address, undefined, { numeric: true });
     const placed = (r) => (r.held ? held : { rank: r.rank, at: this.changed[r.a.address]?.at ?? 0, seq: r.a.seq });
     const urgent = (x, y) => {
@@ -1493,7 +1801,7 @@ export default class SheprdSidebar extends View {
         })
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))
         .child(div().truncate().text_color(waiting ? t.blocked : t.muted).child(g.project.name))
-        .child(div().text_color(t.dim).child(String(g.rows.length)))
+        .child(div().text_color(t.dim).child(String(g.rows.filter((r) => !r.offloaded).length))) // offloaded rows count nowhere
         .when(g.other ? Boolean(v.other_muted) : Boolean(g.project.muted), (el) => el.child(div().text_color(t.dim).child("muted")))
         .when(Boolean(g.project.note), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${g.project.note}`)))
         .child(div().flex_1())
@@ -1507,6 +1815,7 @@ export default class SheprdSidebar extends View {
     // belongs to the terminal.
     const info = Boolean(shared("sheprd.info")) || Boolean(this.shiftInfo);
     const row = (r) => {
+      if (r.offloaded) return this.ghostRow(t, r, closing.has(r.a.address), detailed);
       const a = r.a;
       const machine = a.address.includes("/") ? machineTag(a.address.split("/")[0]) : "";
       const when = this.changed[a.address]?.at;
