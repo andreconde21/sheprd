@@ -1320,7 +1320,8 @@ def agents_dir():
 def write_record(rec):
     agents_dir()
     key = f"{rec['terminal']}@{rec.get('born') or 0}"
-    data = {k: v for k, v in rec.items() if k not in ("key", "resumable", "superseded")}
+    # Worked out on each listing, never stored.
+    data = {k: v for k, v in rec.items() if k not in ("key", "resumable", "superseded", "in_place_alive", "address_taken")}
     fd, tmp = tempfile.mkstemp(dir=AGENTS_DIR, prefix=".rec-")  # 0600
     with os.fdopen(fd, "w") as handle:
         json.dump(data, handle, ensure_ascii=False)
@@ -1398,6 +1399,14 @@ def cmd_seen(args):
         return
     key = f"{terminal}@{t.get('created_ms') or 0}"
     old = next((r for r in read_records() if r["key"] == key), None)
+    if old and old.get("offloaded_at") and old.get("session") != args.session:
+        # Another Claude started by hand in an offloaded agent's shell: the offloaded session keeps
+        # its own record (under a key of its own, so resume no longer types into this busy shell).
+        aside = dict(old)
+        aside["born"] = int(time.time() * 1000)
+        aside["born_was"] = old.get("born")
+        write_record(aside)
+        old = None
     rec = record_from(t, args.session, args.cwd, args.transcript, args.app or "claude-code", old)
     for field in ("closed_at", "closed_by", "brought_back_at", "brought_back_to", "brought_back_born", *OFFLOAD_FIELDS):
         rec.pop(field, None)
@@ -1465,16 +1474,23 @@ def agent_records():
     offloaded = []
     for rec in records:
         t = by_key.get(rec["key"])
-        if t and t.get("state") == "live" and runs_agent(t, rec):
-            if rec.get("offloaded_at"):
-                unload(rec)  # resumed by hand in its shell
-            continue
+        live_t = bool(t and t.get("state") == "live")
         if rec.get("offloaded_at"):
-            if live_sessions.get(rec.get("session")):
-                unload(rec)  # resumed elsewhere: from here on an ordinary record
+            if age_seconds(rec.get("offload_pending") or "") < OFFLOAD_PENDING:
+                continue  # `cards offload` is ending it right now
+            # Only its own session counts as running again: another `claude` typed into its shell
+            # is another agent.
+            mine = live_t and session_of_pid((t.get("foreground") or {}).get("pid")) == rec.get("session")
+            if mine or live_sessions.get(rec.get("session")):
+                unload(rec)  # resumed, here or elsewhere: from here on an ordinary record
                 continue
-            rec["in_place_alive"] = bool(t and t.get("state") == "live")
+            rec["in_place_alive"] = live_t and fg_of(t)[1] in SHELLS
+            # Its address now belongs to something else (another agent in its shell, a terminal
+            # reused after a core restart): the app must not take that one for it.
+            rec["address_taken"] = rec.get("terminal") in live_addresses and not rec["in_place_alive"]
             offloaded.append(rec)
+            continue
+        if live_t and runs_agent(t, rec):
             continue
         moved = live_sessions.get(rec.get("session"))
         if moved and moved != rec.get("terminal"):
@@ -1518,7 +1534,7 @@ def public_offloaded(rec):
     """An offloaded agent for the app's list: where its row goes, not its saved text (the
     app reads that with `cards preview` when the row is opened)."""
     keep = ("key", "terminal", "born", "name", "labels", "title", "cwd", "session", "app", "offloaded_at",
-            "in_place_alive")
+            "in_place_alive", "address_taken")
     out = {k: rec.get(k) for k in keep}
     out["offload"] = {k: v for k, v in (rec.get("offload") or {}).items() if k not in ("screen", "messages")}
     return out
@@ -1737,7 +1753,8 @@ def cmd_restart(args):
 
 OFFLOAD_MESSAGES = 12   # transcript messages kept with an offloaded agent (~40 lines)
 OFFLOAD_SCREEN = 40     # lines of its terminal kept
-OFFLOAD_FIELDS = ("offloaded_at", "offload", "in_place_alive")
+OFFLOAD_FIELDS = ("offloaded_at", "offload", "in_place_alive", "address_taken", "offload_pending")
+OFFLOAD_PENDING = 120   # seconds an offload in progress keeps its record out of the lists
 
 
 def unload(rec):
@@ -1820,6 +1837,7 @@ def cmd_offload(args):
     for field in ("closed_at", "closed_by", "brought_back_at", "brought_back_to", "brought_back_born"):
         rec.pop(field, None)
     rec["offloaded_at"] = now()
+    rec["offload_pending"] = now()  # until Claude has ended: a list meanwhile would see it running
     rec["offload"] = {
         "in_place": in_place,
         "space_name": args.space_name, "tab_name": args.tab_name, "project": args.project,
@@ -1837,6 +1855,8 @@ def cmd_offload(args):
         subprocess.run([hc_binary(), "kill", terminal], capture_output=True, timeout=15)
         wait_state(terminal, lambda x: not x or x.get("state") != "live", 20)
         subprocess.run([hc_binary(), "rm", terminal], capture_output=True, timeout=15)
+    rec.pop("offload_pending", None)
+    write_record(rec)
     print(json.dumps({"offloaded": key, "terminal": t["address"], "in_place": in_place, "session": session}))
 
 

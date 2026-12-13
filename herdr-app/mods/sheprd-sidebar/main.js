@@ -395,7 +395,7 @@ function closedRows(projects, all = spaces(), closed = shared("sheprd.closed")) 
 // own fields are fixed for its key and closing time.
 let closedMemo = { key: null, rows: [] };
 function closedRowsCached(projects, all, closed) {
-  const recs = Object.entries(closed).map(([machine, list]) => `${machine}:${(list ?? []).map((r) => `${r.key}@${r.closed_at}@${r.superseded ? 1 : 0}`).join(",")}`);
+  const recs = Object.entries(closed).map(([machine, list]) => `${machine}:${(list ?? []).map((r) => `${r.key}@${r.closed_at}@${r.superseded ? 1 : 0}${r.resumable ? 1 : 0}@${r.name ?? ""}`).join(",")}`);
   const named = projects.map((p) => `${p.name}=${(p.members ?? []).join(",")}~${(p.match ?? []).join(",")}`);
   const key = [recs.join("|"), named.join("|"), all.map((x) => `${x.id}/${x.name}/${x.machine ?? ""}/${x.folder ?? ""}`).join("|")].join("\n");
   if (key !== closedMemo.key) closedMemo = { key, rows: closedRows(projects, all, closed) };
@@ -487,6 +487,9 @@ const splitAddress = (address) => {
   return at >= 0 ? { machine: address.slice(0, at), terminal: address.slice(at + 1) } : { machine: undefined, terminal: address };
 };
 const ghostAddress = (machine, rec) => (machine === "local" ? rec.terminal : `${machine}/${rec.terminal}`);
+// A row's identity: its address, unless that address now belongs to another
+// terminal (another agent in its shell, an id reused after a core restart).
+const ghostRowAddress = (machine, rec) => (rec.address_taken ? `${ghostAddress(machine, rec)}#${rec.born}` : ghostAddress(machine, rec));
 const ghostId = (row) => `${row.machine}:${row.rec.key}`;
 
 // The offloaded agents as rows of the list: an agent-like record built from where
@@ -495,8 +498,8 @@ function ghostAgents(offloaded, live) {
   const out = [];
   for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (offloaded ?? {}))) {
     for (const rec of list ?? []) {
-      const address = ghostAddress(machine, rec);
-      if (live.has(address)) continue; // running again
+      const address = ghostRowAddress(machine, rec);
+      if (!rec.address_taken && live.has(address)) continue; // running again
       const on = (raw) => (raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null);
       const o = rec.offload ?? {};
       out.push({
@@ -560,7 +563,7 @@ function offloadAgent(address, force) {
 // new tab in its space, with its tab name, project and place in the list.
 function resumeOffloaded(row) {
   const id = ghostId(row);
-  const address = ghostAddress(row.machine, row.rec);
+  const address = ghostRowAddress(row.machine, row.rec);
   if (/** @type {string[]} */ ((shared("sheprd.offloading") ?? [])).includes(address)) return;
   busyOffload(address, true);
   runCards(["resume", row.rec.key], machineOf(row.machine), 120000).then((r) => {
@@ -973,7 +976,7 @@ export default class SheprdSidebar extends View {
     if (req.offload) return requestOffload(req.offload);
     if (req.resume) {
       for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.offloaded") ?? {}))) {
-        const rec = (list ?? []).find((x) => ghostAddress(machine, x) === req.resume);
+        const rec = (list ?? []).find((x) => !x.address_taken && ghostAddress(machine, x) === req.resume);
         if (rec) return resumeOffloaded({ machine, rec });
       }
     }
@@ -1749,7 +1752,7 @@ export default class SheprdSidebar extends View {
     const grouped = (source, sort) => {
       const groups = new Map(order.map((x) => [x.name, { project: x, rows: [] }]));
       const other = { project: { name: "Other", collapsed: v.other_collapsed }, rows: [], other: true };
-      for (const r of source) (groups.get(projectFor(r.space)?.name)?.rows ?? other.rows).push(r);
+      for (const r of source) (groups.get(projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project)?.rows ?? other.rows).push(r);
       const out = [...groups.values(), other].filter((g) => g.rows.length > 0);
       for (const g of out) g.rows.sort(sort === fixed ? ordered(g) : sort);
       return out;
@@ -1764,7 +1767,8 @@ export default class SheprdSidebar extends View {
     // Worked out on the first ask (a drag), not on every render.
     let order_ = null;
     this.agentOrderOf = v.filter === "needs-you" ? () => null
-      : () => (order_ ??= new Map(grouped(rows, fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)])));
+      // Offloaded rows too, so saving a dragged order keeps their places.
+      : () => (order_ ??= new Map(grouped([...rows, ...ghosts], fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)])));
     this.shownAgents = new Map(list.map((g) => [g.other ? null : g.project.name, g.rows.map((r) => r.a.address)]));
 
     const fold = (g) => {
