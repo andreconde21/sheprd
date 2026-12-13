@@ -28,7 +28,7 @@ const CARDS_EVERY_MS = 5000;
 
 const EMPTY_VIEW = { projects: [], hidden: [], filter: "all", active_only: false, other_collapsed: false, density: "detailed", machine_tags: {}, marks: { unread: [], kept: [], dismissed: [], marked: [], highlighted: [] } };
 const view = () => ({ ...EMPTY_VIEW, .../** @type {object} */ (shared("sheprd.view") ?? {}) });
-const marks = () => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], ...(view().marks ?? {}) });
+const marks = (v = view()) => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], ...(v.marks ?? {}) });
 
 // A ticket-like card id (HZ-018, CAL-1189); "session" and other made-up ids are not.
 const TICKET = /^[A-Z][A-Z0-9]{1,5}-\d+$/;
@@ -110,13 +110,37 @@ function untie(keys, space) {
   return out;
 }
 
+// A space's project: the first project naming it by ref (machine/name#id), else
+// the first naming it by machine/name (any case), else the first whose match
+// words are in its name or folder. Looked up in an index built once per
+// projects list: walking every project's members for each space cost ~9 ms a
+// render with 60 agents.
+const projectIndexes = new WeakMap();
+function projectIndex(projects) {
+  let index = projectIndexes.get(projects);
+  if (!index) {
+    const byRef = new Map();
+    const byName = new Map();
+    for (const p of projects) {
+      for (const m of p.members ?? []) {
+        if (!byRef.has(m)) byRef.set(m, p);
+        const low = m.toLowerCase();
+        if (!byName.has(low)) byName.set(low, p);
+      }
+    }
+    const words = projects.map((p) => [p, (p.match ?? []).filter(Boolean).map((m) => m.toLowerCase())]);
+    index = { byRef, byName, words };
+    projectIndexes.set(projects, index);
+  }
+  return index;
+}
 function projectOf(space, projects) {
   if (!space) return null;
-  const byMember = projects.find((p) => (p.members ?? []).some((m) => isRef(m, space)))
-    ?? projects.find((p) => (p.members ?? []).some((m) => isNameKey(m, space)));
+  const index = projectIndex(projects);
+  const byMember = index.byRef.get(spaceRef(space)) ?? index.byName.get(spaceKey(space).toLowerCase());
   if (byMember) return byMember;
   const hay = `${space.name} ${space.folder ?? ""}`.toLowerCase();
-  return projects.find((p) => (p.match ?? []).some((m) => m && hay.includes(m.toLowerCase()))) ?? null;
+  return index.words.find(([, words]) => words.some((m) => hay.includes(m)))?.[0] ?? null;
 }
 
 // A space Herdr recreates (after a restart, say) gets a new id, so the ref the
@@ -259,6 +283,8 @@ function cardsByAddress() {
   return cardsMemo;
 }
 
+const hcNames = () => new Map(terminals().filter((x) => x.name).map((x) => [x.address, x.name]));
+
 // Stores freshly loaded cards and a new revision, so every mod's memo rebuilds;
 // nothing when no machine's cards changed (null).
 function storeCards(docs) {
@@ -307,6 +333,7 @@ async function cardsJson(machine) {
 // Claude session with the same hc name in its old space (`herdr.space` label),
 // or in a new space that then joins its project.
 const CLOSED_EVERY_MS = 30000;
+const ROW_BUDGET_MS = 30;
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
 const closedName = (rec) => rec.name || rec.title || rec.terminal;
@@ -336,11 +363,11 @@ async function fetchClosed(list) {
 
 // Closed agents with their place: the live space their label names, else the
 // project whose members still name that space, else what was recorded at close.
-function closedRows(projects, all = spaces()) {
+function closedRows(projects, all = spaces(), closed = shared("sheprd.closed")) {
   const bySpace = new Map(all.map((x) => [x.id, x]));
   const members = projects.flatMap((x) => (x.members ?? []).map((m) => [x.name, m]));
   const rows = [];
-  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {}))) {
+  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (closed ?? {}))) {
     for (const rec of list ?? []) {
       const raw = rec.labels?.["herdr.space"];
       const id = raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null;
@@ -354,6 +381,19 @@ function closedRows(projects, all = spaces()) {
     }
   }
   return rows;
+}
+
+// The closed rows, worked out again only when the records, the projects or
+// the spaces change: on omarchy (45 records) they took 9 ms of a render the
+// host cuts off at ~50 ms. The key lists what a row is made of; a record's
+// own fields are fixed for its key and closing time.
+let closedMemo = { key: null, rows: [] };
+function closedRowsCached(projects, all, closed) {
+  const recs = Object.entries(closed).map(([machine, list]) => `${machine}:${(list ?? []).map((r) => `${r.key}@${r.closed_at}@${r.superseded ? 1 : 0}`).join(",")}`);
+  const named = projects.map((p) => `${p.name}=${(p.members ?? []).join(",")}~${(p.match ?? []).join(",")}`);
+  const key = [recs.join("|"), named.join("|"), all.map((x) => `${x.id}/${x.name}/${x.machine ?? ""}/${x.folder ?? ""}`).join("|")].join("\n");
+  if (key !== closedMemo.key) closedMemo = { key, rows: closedRows(projects, all, closed) };
+  return closedMemo.rows;
 }
 
 function closedBusy(id, text) {
@@ -630,6 +670,7 @@ export default class SheprdSidebar extends View {
   // load at a time, machines asked in parallel; a machine that fails this time
   // keeps its last cards.
   loadCards(cx) {
+    this.hcNames = hcNames();
     if (this.loading) return;
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -675,7 +716,7 @@ export default class SheprdSidebar extends View {
     if (left.length !== back.length) setShared("sheprd.back", left);
   }
 
-  closedSection(t, crows) {
+  closedSection(t, crows, count = crows.length, budget = (row) => row) {
     const open = this.showClosed;
     const busy = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {});
     const head = h_flex().id("pj-closed").px(8).pt(8).h(30).flex_none().gap(6).items_center()
@@ -688,7 +729,7 @@ export default class SheprdSidebar extends View {
       })
       .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
       .child(div().child("Closed"))
-      .child(div().child(String(crows.length)));
+      .child(div().child(String(count)));
     if (!open) return [head];
     const now = Date.now();
     // Like a live agent's row: a hollow dot for the status, the name, its space
@@ -732,7 +773,7 @@ export default class SheprdSidebar extends View {
       out.push(h_flex().id(`clp-${name ?? "other"}`).px(8).pt(6).h(24).flex_none().gap(6).items_center().text_size(11).text_color(t.dim)
         .child(div().truncate().child(name ?? "Other"))
         .child(div().child(String(rows.length))));
-      out.push(...rows.map(line));
+      out.push(...rows.map((row) => budget(row, line)).filter(Boolean));
     }
     return out;
   }
@@ -1065,7 +1106,7 @@ export default class SheprdSidebar extends View {
   // them below, indented. Open teams are remembered on this computer.
   teamRows(t, g, row) {
     const chiefs = g.other ? [] : g.rows.filter((r) => r.highlighted);
-    if (!chiefs.length || chiefs.length === g.rows.length) return g.rows.map(row);
+    if (!chiefs.length || chiefs.length === g.rows.length) return g.rows.map(row).filter(Boolean);
     if (!this.teamOpen) {
       try {
         this.teamOpen = new Set(JSON.parse(localStorage.getItem("teams.open") ?? "[]"));
@@ -1095,7 +1136,11 @@ export default class SheprdSidebar extends View {
       .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
       .child(div().flex_1())
       .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0)));
-    return [...chiefs.map(row), line, ...(open ? team.map((r) => v_flex().w_full().flex_none().pl(12).child(row(r))) : [])];
+    const teamRow = (r) => {
+      const el = row(r);
+      return el && v_flex().w_full().flex_none().pl(12).child(el);
+    };
+    return [...chiefs.map(row), line, ...(open ? team.map(teamRow) : [])].filter(Boolean);
   }
 
   // ---- dragging a project or an agent -------------------------------------
@@ -1147,7 +1192,7 @@ export default class SheprdSidebar extends View {
   // 1 below it, 0 not a reorder (another project, itself, Other, Needs you).
   reorderLine(address, d = this.drag?.moved ? this.drag : null) {
     if (!d || d.space === undefined || !address || d.overRow !== address || address === d.address) return 0;
-    if (d.from === null || d.over !== d.from || !this.agentOrder) return 0;
+    if (d.from === null || d.over !== d.from || !this.agentOrderOf?.()) return 0;
     const shown = this.shownAgents?.get(d.from) ?? [];
     const to = shown.indexOf(address), from = shown.indexOf(d.address);
     if (to < 0) return 0;
@@ -1157,7 +1202,7 @@ export default class SheprdSidebar extends View {
   // Saves the project's agent order with the dragged agent next to the row it
   // was dropped on.
   reorderAgent(d) {
-    const all = this.agentOrder?.get(d.from) ?? [];
+    const all = this.agentOrderOf?.()?.get(d.from) ?? [];
     const below = this.reorderLine(d.overRow, d) > 0;
     const rest = all.filter((k) => k !== d.address);
     const at = rest.indexOf(d.overRow);
@@ -1288,6 +1333,18 @@ export default class SheprdSidebar extends View {
     if (p.menu) return this.menuView(t);
 
     const now = Date.now();
+    // The host interrupts a render at ~50 ms of wall time and then keeps the
+    // last good one, frozen, until a render finishes. Past ROW_BUDGET_MS rows
+    // are left out (and counted) so this one always finishes.
+    let skipped = 0;
+    const budget = (item, build) => {
+      if (Date.now() - now > ROW_BUDGET_MS) {
+        skipped++;
+        return null;
+      }
+      return build(item);
+    };
+    const left = () => skipped;
     this.join(now);
     const v = view();
     const all = agents();
@@ -1296,7 +1353,7 @@ export default class SheprdSidebar extends View {
     if (v.filter === "marked" && fresh.length) {
       saveMarks((x) => ({ ...x, marked: [...x.marked, ...fresh.filter((a) => !x.marked.includes(a))] }));
     }
-    const m = marks();
+    const m = v.filter === "marked" && fresh.length ? marks() : marks(v); // just saved: read it back
     const allSpaces = spaces();
     const spaceById = new Map(allSpaces.map((s) => [s.id, s]));
     // A space's project, worked out once per render: rows, groupings and the
@@ -1310,14 +1367,19 @@ export default class SheprdSidebar extends View {
     this.attend(all, spaceById);
     this.welcomeBack(all, spaceById, v.projects);
     if ((shared("sheprd.closed.refresh") ?? 0) > (this.closedAt ?? 0)) this.loadClosed(cx);
-    const crows = closedRows(v.projects, allSpaces);
+    // Folded, Closed shows only its count.
+    const closed = /** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {});
+    const closedCount = Object.values(closed).reduce((n, list) => n + (list?.length ?? 0), 0);
+    const crows = this.showClosed && closedCount ? closedRowsCached(v.projects, allSpaces, closed) : [];
     const closing = new Set(/** @type {string[]} */ (shared("sheprd.closing") ?? []));
     const cards = cardsByAddress();
     const dismissed = new Set(m.dismissed);
 
     // Each terminal's hc name (`hc name`, `hc run --name`), by address: the
-    // agent's fixed name in the list, when it has one.
-    const hcName = new Map(terminals().filter((x) => x.name).map((x) => [x.address, x.name]));
+    // agent's fixed name in the list, when it has one. Read with the cards
+    // (every 5 s), not here: terminals() took up to 6 ms of a loaded render.
+    this.hcNames ??= hcNames();
+    const hcName = this.hcNames;
     const everyRow = all
       .map((a) => {
         const space = spaceById.get(a.space);
@@ -1391,8 +1453,10 @@ export default class SheprdSidebar extends View {
     // Every agent of each project in its order, filter or not, for a drop to
     // place the dragged one among all of them. Needs you sorts by urgency, so
     // agents are not reordered there.
-    this.agentOrder = v.filter === "needs-you" ? null
-      : new Map(grouped(rows, fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)]));
+    // Worked out on the first ask (a drag), not on every render.
+    let order_ = null;
+    this.agentOrderOf = v.filter === "needs-you" ? () => null
+      : () => (order_ ??= new Map(grouped(rows, fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)])));
     this.shownAgents = new Map(list.map((g) => [g.other ? null : g.project.name, g.rows.map((r) => r.a.address)]));
 
     const fold = (g) => {
@@ -1592,8 +1656,10 @@ export default class SheprdSidebar extends View {
           this.shiftInfo = false;
           cx.notify();
         })
-        .children(list.map((g) => this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, row))])))
+        .children(list.map((g) => this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, (r) => budget(r, row)))])))
         .when(v.hidden.length > 0, (el) => el.children(this.hiddenSection(t, v, everyRow)))
-        .when(crows.length > 0, (el) => el.children(this.closedSection(t, crows))));
+        .when(closedCount > 0, (el) => el.children(this.closedSection(t, crows, closedCount, budget)))
+        .when(left() > 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim)
+          .child(`${left()} more not drawn: this update ran long. They show on the next one, or fold a project.`))));
   }
 }

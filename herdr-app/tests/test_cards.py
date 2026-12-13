@@ -1128,6 +1128,30 @@ class ImportSessionsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
+class ProjectOfTests(unittest.TestCase):
+    """A space's project: by ref first (any project), then by machine/name, then match words."""
+
+    def project_of(self, projects, space):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source[source.index("const spaceKey ="):source.index("// A space Herdr recreates")]
+        script = block + f"\nconst ps = {json.dumps(projects)};\nconsole.log(JSON.stringify(projectOf({json.dumps(space)}, ps)?.name ?? null));"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_ref_wins_over_an_earlier_projects_name_key(self):
+        projects = [{"name": "A", "members": ["local/api"]}, {"name": "B", "members": ["local/api#sp1"]}]
+        self.assertEqual(self.project_of(projects, {"id": "sp1", "name": "api", "machine": None}), "B")
+        self.assertEqual(self.project_of(projects, {"id": "sp2", "name": "API", "machine": None}), "A")
+
+    def test_match_words_then_nothing(self):
+        projects = [{"name": "LF", "members": [], "match": ["lf-seguros"]}]
+        self.assertEqual(self.project_of(projects, {"id": None, "name": "", "machine": "dev", "folder": "/root/Projects/LF-Seguros-Web"}), "LF")
+        self.assertIsNone(self.project_of(projects, {"id": "x", "name": "other", "machine": None, "folder": "/tmp"}))
+        self.assertIsNone(self.project_of(projects, None))
+
+
 class RelinkTests(unittest.TestCase):
     """A space Herdr recreated takes over its dead ref, only when one project holds that name."""
 
