@@ -333,7 +333,11 @@ async function cardsJson(machine) {
 // Claude session with the same hc name in its old space (`herdr.space` label),
 // or in a new space that then joins its project.
 const CLOSED_EVERY_MS = 30000;
-const ROW_BUDGET_MS = 30;
+// Rows are left out only once the render is this far in: the host cuts it off
+// at ~50 ms. Counted from the render's start, not the first row, but late enough
+// that a slow start (32 ms seen on a loaded omarchy, where rows then take ~4 ms)
+// still draws every row.
+const ROW_BUDGET_MS = 40;
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
 const closedName = (rec) => rec.name || rec.title || rec.terminal;
@@ -751,6 +755,11 @@ export default class SheprdSidebar extends View {
       exec("hostname", []).then((r) => r.code === 0 && setShared("sheprd.hostname", r.stdout.trim()), () => {});
     }
     cx.timer.every(CARDS_EVERY_MS, (cx) => this.loadCards(cx));
+    // A render that left rows out draws again a second later, so they come back
+    // without waiting for the next change.
+    cx.timer.every(1000, (cx) => {
+      if (this.leftOut) cx.notify();
+    });
     this.showClosed = localStorage.getItem("showClosed") === "1";
     this.loadClosed(cx);
     cx.timer.every(CLOSED_EVERY_MS, (cx) => this.loadClosed(cx));
@@ -1637,6 +1646,7 @@ export default class SheprdSidebar extends View {
     // last good one, frozen, until a render finishes. Past ROW_BUDGET_MS rows
     // are left out (and counted) so this one always finishes.
     let skipped = 0;
+    this.leftOut = 0;
     const budget = (item, build) => {
       if (Date.now() - now > ROW_BUDGET_MS) {
         skipped++;
@@ -1644,7 +1654,10 @@ export default class SheprdSidebar extends View {
       }
       return build(item);
     };
-    const left = () => skipped;
+    const left = () => {
+      this.leftOut = skipped; // read by the 1 s timer: draw again
+      return skipped;
+    };
     this.join(now);
     this.takeRequests();
     const v = view();
@@ -1973,6 +1986,6 @@ export default class SheprdSidebar extends View {
         .when(v.hidden.length > 0, (el) => el.children(this.hiddenSection(t, v, everyRow)))
         .when(closedCount > 0, (el) => el.children(this.closedSection(t, crows, closedCount, budget)))
         .when(left() > 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim)
-          .child(`${left()} more not drawn: this update ran long. They show on the next one, or fold a project.`))));
+          .child(`${left()} more not drawn: this update ran long. They come back in a second, or fold a project.`))));
   }
 }
