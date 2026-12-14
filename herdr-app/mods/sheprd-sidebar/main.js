@@ -338,6 +338,19 @@ const CLOSED_EVERY_MS = 30000;
 // that a slow start (32 ms seen on a loaded omarchy, where rows then take ~4 ms)
 // still draws every row.
 const ROW_BUDGET_MS = 40;
+
+// redraw:begin (run in node by tests/test_cards.py)
+// A render that left rows out may draw again, but only a few times and spaced
+// out: under load every render can run long, and redrawing on a timer then
+// swaps the list every second (rows vanishing, the list jumping). A render
+// the host cuts off is not retried at all: it keeps its last good frame.
+const REDRAW_TRIES = 2;
+const REDRAW_GAP_MS = 3000;
+const redrawDue = (st, now) => Boolean(st) && st.left > 0 && st.tries < REDRAW_TRIES && now - st.at >= REDRAW_GAP_MS;
+// What a finished render leaves for the timer: nothing to do when it drew
+// every row (which also resets the tries).
+const afterRender = (st, skipped, now) => (skipped > 0 ? { left: skipped, tries: st?.tries ?? 0, at: now } : { left: 0, tries: 0, at: now });
+// redraw:end
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
 const closedName = (rec) => rec.name || rec.title || rec.terminal;
@@ -811,10 +824,13 @@ export default class SheprdSidebar extends View {
       exec("hostname", []).then((r) => r.code === 0 && setShared("sheprd.hostname", r.stdout.trim()), () => {});
     }
     cx.timer.every(CARDS_EVERY_MS, (cx) => this.loadCards(cx));
-    // A render that left rows out draws again a second later, so they come back
-    // without waiting for the next change.
+    // A render that left rows out draws again, at most REDRAW_TRIES times,
+    // REDRAW_GAP_MS apart (redrawDue).
     cx.timer.every(1000, (cx) => {
-      if (this.leftOut) cx.notify();
+      const now = Date.now();
+      if (!redrawDue(this.redraw, now)) return;
+      this.redraw = { ...this.redraw, tries: this.redraw.tries + 1, at: now };
+      cx.notify();
     });
     this.loadClosed(cx);
     cx.timer.every(CLOSED_EVERY_MS, (cx) => this.loadClosed(cx));
@@ -1708,9 +1724,6 @@ export default class SheprdSidebar extends View {
     // last good one, frozen, until a render finishes. Past ROW_BUDGET_MS rows
     // are left out (and counted) so this one always finishes.
     let skipped = 0;
-    // Set until this render reaches its end: one the host cuts off at ~50 ms
-    // leaves it set, so the 1 s timer draws again instead of leaving it frozen.
-    this.leftOut = 1;
     const budget = (item, build) => {
       if (Date.now() - now > ROW_BUDGET_MS) {
         skipped++;
@@ -1719,7 +1732,7 @@ export default class SheprdSidebar extends View {
       return build(item);
     };
     const left = () => {
-      this.leftOut = skipped; // read by the 1 s timer: draw again
+      this.redraw = afterRender(this.redraw, skipped, now); // read by the 1 s timer
       return skipped;
     };
     this.join(now);
@@ -1838,7 +1851,7 @@ export default class SheprdSidebar extends View {
     // The rail has no filter chips, so it shows every agent that isn't hidden.
     if (narrow()) {
       const rail = this.rail(t, grouped(rows, fixed), m);
-      this.leftOut = 0; // the rail draws everything
+      this.redraw = afterRender(this.redraw, 0, now); // the rail draws everything
       return rail;
     }
     const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
