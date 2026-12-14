@@ -1507,7 +1507,9 @@ class RelinkTests(unittest.TestCase):
         view = {"projects": [{"name": "A", "members": [], "agents": ["dev/infra"]},
                              {"name": "B", "members": ["dev/Bluehost"]}], "hidden": []}
         live = [{"id": "dev/sp5", "name": "Bluehost", "machine": "dev"}]
-        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))"))
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))")
+        self.assertEqual(got["projects"][0]["members"], [])  # not pulled into A
+        self.assertEqual(got["projects"][1]["members"], ["dev/Bluehost", "dev/Bluehost#dev/sp5"])  # B's name key gains a ref
 
     def test_two_projects_with_one_name_take_a_move_once(self):
         space = {"id": "dev/sp1", "name": "x", "machine": "dev"}
@@ -1560,6 +1562,17 @@ class RelinkTests(unittest.TestCase):
         # Hidden by ref stays hidden after a rename.
         self.assertTrue(self.js(f"isHiddenSpace({json.dumps(space)}, ['local/~#sp1'])"))
 
+    def test_a_space_held_by_an_old_name_key_gets_a_ref(self):
+        view = {"projects": [{"name": "Personal", "members": ["local/Workout"]}], "hidden": ["local/Scratch"]}
+        live = [{"id": "sp1", "name": "Workout", "machine": None}, {"id": "sp2", "name": "Scratch", "machine": None}]
+        out = self.run_js(view, live)
+        self.assertEqual(out["projects"][0]["members"], ["local/Workout", "local/Workout#sp1"])
+        self.assertEqual(out["hidden"], ["local/Scratch", "local/Scratch#sp2"])
+        self.assertIsNone(self.run_js(out | {"projects": out["projects"]}, live))  # once
+        renamed = [{"id": "sp1", "name": "Projects", "machine": None}]
+        self.assertEqual(self.js(f"projectOf({json.dumps(renamed[0])}, {json.dumps(out['projects'])}).name"), "Personal")
+        self.assertIsNone(self.js("refId('local/C#')"))
+
     def test_a_ref_is_its_machine_and_id(self):
         self.assertTrue(self.js("isRef('local/a#b#sp1', {id: 'sp1', name: 'x', machine: null})"))
         self.assertFalse(self.js("isRef('dev/x#sp1', {id: 'sp1', name: 'x', machine: null})"))
@@ -1593,7 +1606,8 @@ class RelinkTests(unittest.TestCase):
         # One name in two placed spaces of different projects: left where it was.
         torn = "new Map([['dev/sp1', ['dev/x']], ['dev/sp2', []]])"
         two = [{"name": "P", "members": ["dev/a#dev/sp1"]}, {"name": "Q", "members": ["dev/b#dev/sp2"], "agents": ["dev/x"]}]
-        live2 = [{"id": "dev/sp1", "name": "a", "machine": "dev"}, {"id": "dev/sp2", "name": "b", "machine": "dev"}]
+        # Q's space comes first: without the tie rule the last one (P) would take dev/x.
+        live2 = [{"id": "dev/sp2", "name": "b", "machine": "dev"}, {"id": "dev/sp1", "name": "a", "machine": "dev"}]
         self.assertIsNone(self.js(f"remembered({json.dumps(two)}, {json.dumps(live2)}, new Map([['dev/sp1', ['dev/x']], ['dev/sp2', ['dev/x']]]))"))
 
     def test_a_hidden_space_stays_hidden_after_a_restart(self):

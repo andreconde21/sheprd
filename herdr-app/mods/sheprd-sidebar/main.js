@@ -119,7 +119,10 @@ function agentKeysBySpace() {
 // space at every cd, and the space fell to Other.
 const spaceKey = (s) => `${s?.machine ?? "local"}/${s?.name ?? ""}`;
 const spaceRef = (s) => `${spaceKey(s)}#${s?.id ?? ""}`;
-const refId = (key) => (key.includes("#") ? key.slice(key.lastIndexOf("#") + 1) : null);
+const refId = (key) => {
+  const id = key.includes("#") ? key.slice(key.lastIndexOf("#") + 1) : "";
+  return id || null; // `local/C#` is a name key, not a ref
+};
 const refMachine = (key) => key.slice(0, key.indexOf("/"));
 const isRef = (key, s) => Boolean(s) && refId(key) === s.id && refMachine(key) === (s.machine ?? "local");
 const isNameKey = (key, s) => Boolean(s) && key.toLowerCase() === spaceKey(s).toLowerCase();
@@ -214,6 +217,16 @@ function relinked(v, live, ready, keysBySpace = new Map()) {
   let moved = false;
   for (const s of live) {
     const want = spaceKey(s).toLowerCase();
+    // Held by an old name key only: add a ref, so a later rename (the name
+    // follows the folder) doesn't drop it.
+    if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
+      const i = out.findIndex((keys) => keys.some((k) => isNameKey(k, s)));
+      if (i >= 0) {
+        out[i].push(spaceRef(s));
+        moved = true;
+        continue;
+      }
+    }
     if (held(s)) continue;
     // First its agents: a space no project or the hidden list names (a new
     // one: a relaunch, a resume, a core restart) holding an agent remembered
