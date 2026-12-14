@@ -1060,7 +1060,7 @@ class OffloadTests(unittest.TestCase):
         with unittest.mock.patch.object(cards, "Core", return_value=core):
             return cards.agent_records()
 
-    def offload(self, t, force=False, keep_shell=False):
+    def offload(self, t, force=False, keep_shell=False, shell_jobs=()):
         args = argparse.Namespace(terminal_ref="t1", force=force, save=False, save_timeout=4, space_name="LF",
                                   tab_name="qa", tab_index=2, project="LF", order=3, keep_shell=keep_shell)
         runs = []
@@ -1071,6 +1071,7 @@ class OffloadTests(unittest.TestCase):
         with unittest.mock.patch.object(cards, "hc_json", return_value=t), \
                 unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
                 unittest.mock.patch.object(cards, "running_jobs", return_value=[]), \
+                unittest.mock.patch.object(cards, "shell_jobs", return_value=list(shell_jobs)), \
                 unittest.mock.patch.object(cards, "find_transcript", return_value=self.transcript), \
                 unittest.mock.patch.object(cards, "end_claude", ended), \
                 unittest.mock.patch.object(cards, "wait_state", return_value={}), \
@@ -1090,6 +1091,13 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual((rec["offload"]["tab_index"], rec["offload"]["order"], rec["offload"]["project"]), (2, 3, "LF"))
         self.assertEqual([m["text"] for m in rec["offload"]["messages"]], ["fix the login", "Fixed and pushed."])
         self.assertEqual(rec["offload"]["screen"], "line 1\nline 2")
+
+    def test_jobs_of_its_shell_are_asked_about_first(self):
+        # `npm run dev &` then `claude` in one terminal: ending the terminal would end the server.
+        jobs = ["pid 5: npm run dev"]
+        self.assertEqual(self.offload(self.terminal(), shell_jobs=jobs), ("refused 3", [], False))
+        self.assertEqual(cards.read_records(), [])
+        self.assertEqual(self.offload(self.terminal(), shell_jobs=jobs, keep_shell=True)[0], "offloaded")
 
     def test_keep_shell_ends_only_its_claude(self):
         self.assertEqual(self.offload(self.terminal(), keep_shell=True), ("offloaded", ["read"], True))

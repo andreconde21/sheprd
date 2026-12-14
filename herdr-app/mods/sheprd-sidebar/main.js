@@ -755,6 +755,8 @@ function offloadAgent(address, force) {
   runCards(args, machine, 120000).then((r) => {
     busyOffload(address, false);
     if (r && (r.code === 2 || r.code === 3)) return openConfirmOffload(address, `${firstLine(r)}.`.replace(/; offload it anyway with --force\.$/, "."));
+    // No Claude session to offload (just started, a wrapper): close it and keep it for later instead.
+    if (r && r.code === 1 && /not running a Claude session/.test(firstLine(r))) return closeAgent(address, space, a?.tab_name, project?.name ?? null);
     if (!r || r.code !== 0) return notify({ title: "Not offloaded", body: firstLine(r), level: "warning" });
     setShared("sheprd.closed.refresh", Date.now());
   }, () => busyOffload(address, false));
