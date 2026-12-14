@@ -139,6 +139,11 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   rest go to Other. `short` is the two-letter rail tag.
 - `order` on a project (optional): agent addresses in the order the user
   dragged them; agents it doesn't list follow in the spaces' order.
+- `agents` on a project (optional): `machine/<hc name>` (`local` for the hub)
+  of the agents whose space was moved there by hand. A space that comes back
+  with a new id (relaunch, resume or bring-back in a new space, a core
+  restart) goes to the one project holding one of its agents' names, before
+  any name or match rule. A move takes the names out of every other project.
 - `filter`: `needs-you` | `working` | `marked` | `all`.
 - `active_only` and `marks.kept`: sheprd's Active view. The app's sidebar no
   longer offers it (Marked covers it) and leaves them as they are.
@@ -147,6 +152,9 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   Herdr's global sounds).
 - `density`: `detailed` (two lines per agent: its work, then `space · machine`)
   | `compact` (one line, the space name). Missing means `detailed`.
+- `show_closed`: `true` shows closed agents (`cards closed`) as greyed rows in
+  their place in the list; missing or `false` hides them. Offloaded agents
+  always show.
 - `machine_tags`: a short tag per machine name, shown instead of the host name.
   A machine without one gets its name's first part, cut to 3 letters when
   longer than 5 (`development-central` → `dev`); this machine gets none.
@@ -225,6 +233,11 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   rest go to Other. `short` is the two-letter rail tag.
 - `order` on a project (optional): agent addresses in the order the user
   dragged them; agents it doesn't list follow in the spaces' order.
+- `agents` on a project (optional): `machine/<hc name>` (`local` for the hub)
+  of the agents whose space was moved there by hand. A space that comes back
+  with a new id (relaunch, resume or bring-back in a new space, a core
+  restart) goes to the one project holding one of its agents' names, before
+  any name or match rule. A move takes the names out of every other project.
 - `filter`: `needs-you` | `working` | `marked` | `all`.
 - `active_only` and `marks.kept`: sheprd's Active view. The app's sidebar no
   longer offers it (Marked covers it) and leaves them as they are.
@@ -233,6 +246,9 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   Herdr's global sounds).
 - `density`: `detailed` (two lines per agent: its work, then `space · machine`)
   | `compact` (one line, the space name). Missing means `detailed`.
+- `show_closed`: `true` shows closed agents (`cards closed`) as greyed rows in
+  their place in the list; missing or `false` hides them. Offloaded agents
+  always show.
 - `machine_tags`: a short tag per machine name, shown instead of the host name.
   A machine without one gets its name's first part, cut to 3 letters when
   longer than 5 (`development-central` → `dev`); this machine gets none.

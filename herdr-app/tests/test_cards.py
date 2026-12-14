@@ -1025,7 +1025,7 @@ class ClosedAgentTests(unittest.TestCase):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as f:
             js = f.read()
         for needle in ('"close", terminal, "--save"', '"bring-back", row.rec.key', '"forget", row.rec.key',
-                       '"closed", "--json"', "Close, keep for later", "closedSection("):
+                       '"closed", "--json"', "Close, keep for later", "closedAgents(", "this.closedRow(t, r, detailed"):
             self.assertIn(needle, js)
 
 
@@ -1228,6 +1228,12 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(sent[0], "run")  # a new terminal, not a send into the stranger
 
 
+class ViewKeysTests(unittest.TestCase):
+    def test_the_show_closed_toggle_is_a_view_key(self):
+        # The header's show-closed button writes it with `cards view-set`.
+        self.assertIn("show_closed", cards.VIEW_KEYS)
+
+
 class ImportSessionsTests(unittest.TestCase):
     """`cards import-sessions`: past Claude sessions into the closed list, one per agent."""
 
@@ -1385,6 +1391,75 @@ class ProjectOfTests(unittest.TestCase):
         self.assertIsNone(self.project_of(projects, None))
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's closedAgents block")
+class ClosedInPlaceTests(unittest.TestCase):
+    """Closed agents become rows where they were: an id of their own, their space only while it lives."""
+
+    def closed_agents(self, crows, taken):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        ghost = next(line for line in source.splitlines() if line.startswith("const ghostAddress ="))
+        block = source[source.index("function closedAgents("):source.index("function busyOffload(")]
+        script = (ghost + "\n" + block + f"\nconsole.log(JSON.stringify(closedAgents({json.dumps(crows)}, new Set({json.dumps(taken)})).map(a => [a.address, a.space, a.closed.project])));")
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def row(self, terminal, born, machine="local", alive=True, project="P"):
+        rec = {"key": f"{terminal}@{born}", "terminal": terminal, "born": born, "labels": {"herdr.space": "sp1", "herdr.tab": "tb1"}}
+        return {"machine": machine, "rec": rec, "project": project, "spaceName": "api", "spaceAlive": alive}
+
+    def test_its_old_address_while_free_else_address_and_born(self):
+        # Newest first: the agent that closed last keeps the plain address.
+        got = self.closed_agents([self.row("t1", 5), self.row("t1", 9), self.row("t2", 3)], ["t2"])
+        self.assertEqual([a[0] for a in got], ["t1", "t1#5", "t2#3"])
+
+    def keep_unseen(self, old, order):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source[source.index("function keepUnseen("):source.index("function busyOffload(")]
+        result = subprocess.run(["node", "-e", block + f"\nconsole.log(JSON.stringify(keepUnseen({json.dumps(old)}, {json.dumps(order)})));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_drag_keeps_the_entries_it_could_not_see(self):
+        # t2 was hidden (closed rows off): it stays after t1, where it was; t9#4 stand-ins are dropped.
+        self.assertEqual(self.keep_unseen(["t1", "t2", "t3", "t9#4"], ["t3", "t1"]), ["t3", "t1", "t2"])
+        self.assertEqual(self.keep_unseen(["t2", "t1"], ["t1", "t5#2"]), ["t2", "t1"])
+
+    def test_a_remote_agent_keeps_its_machine_and_a_dead_space_leaves_only_its_project(self):
+        got = self.closed_agents([self.row("t4", 1, machine="dev"), self.row("t5", 2, alive=False, project="LF")], [])
+        self.assertEqual(sorted(got), [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's filter block")
+class SidebarFilterTests(unittest.TestCase):
+    """Closed agents show only in All; offloaded ones in All and, when marked, in Marked."""
+
+    def shows(self, row):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// filter:begin", 1)[1].split("// filter:end", 1)[0].split("\n", 1)[1]
+        script = block + f"\nconst r = {json.dumps(row)};\nconsole.log(JSON.stringify(['all','marked','needs-you','working'].filter(f => inFilter(r, f))));"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_closed_agent_shows_only_in_all_even_when_marked_or_highlighted(self):
+        closed = {"a": {"status": "closed"}, "closed": {}, "marked": True, "highlighted": True, "needs": False}
+        self.assertEqual(self.shows(closed), ["all"])
+        self.assertEqual(self.shows({**closed, "needs": True, "held": True}), ["all"])
+
+    def test_an_offloaded_agent_shows_in_all_and_in_marked_when_marked(self):
+        off = {"a": {"status": "offloaded"}, "offloaded": {}, "marked": True, "needs": False}
+        self.assertEqual(self.shows(off), ["all", "marked"])
+        self.assertEqual(self.shows({**off, "marked": False}), ["all"])
+
+    def test_a_live_agent_follows_each_filter(self):
+        self.assertEqual(self.shows({"a": {"status": "working"}, "marked": True, "needs": False}), ["all", "marked", "working"])
+
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
 class RelinkTests(unittest.TestCase):
     """A space Herdr recreated takes over its dead ref, only when one project holds that name."""
@@ -1398,6 +1473,65 @@ class RelinkTests(unittest.TestCase):
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def js(self, expr):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// relink:begin", 1)[1].split("// relink:end", 1)[0].split("\n", 1)[1]
+        result = subprocess.run(["node", "-e", "const spaces = () => [];\n" + block + f"\nconsole.log(JSON.stringify({expr}));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_recreated_space_follows_its_agent_even_when_its_name_is_ambiguous(self):
+        # mnt-chief's space "Projects" got a new id; dead "Projects" refs sit in two projects,
+        # so the name rule gives up, but its agent was placed by hand in Maintenances.
+        view = {"projects": [
+            {"name": "Cockpit", "members": ["dev/Projects#dev/spA"]},
+            {"name": "Prospecting", "members": ["dev/Projects#dev/spB"], "match": ["projects"]},
+            {"name": "Maintenances", "members": ["dev/Projects#dev/spOLD"], "agents": ["dev/mnt-chief"]}], "hidden": []}
+        live = [{"id": "dev/spNEW", "name": "Projects", "machine": "dev"}]
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/spNEW', ['dev/mnt-chief']]]))")
+        self.assertEqual(got["projects"][2]["members"], ["dev/Projects#dev/spNEW"])
+        self.assertEqual(got["projects"][0]["members"], ["dev/Projects#dev/spA"])
+        # Without its agent's name it stays put (ambiguous): nothing moves.
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']))"))
+
+    def test_a_space_already_placed_by_ref_is_left_alone(self):
+        view = {"projects": [{"name": "A", "members": ["dev/x#dev/sp1"]}, {"name": "B", "members": [], "agents": ["dev/a1"]}], "hidden": []}
+        live = [{"id": "dev/sp1", "name": "x", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp1', ['dev/a1']]]))"))
+
+    def test_a_live_space_that_was_never_recreated_is_not_pulled_by_an_agent_name(self):
+        # infra's tab now runs in the Bluehost space, which B holds by name: no dead ref in A, no move.
+        view = {"projects": [{"name": "A", "members": [], "agents": ["dev/infra"]},
+                             {"name": "B", "members": ["dev/Bluehost"]}], "hidden": []}
+        live = [{"id": "dev/sp5", "name": "Bluehost", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))"))
+
+    def test_two_projects_with_one_name_take_a_move_once(self):
+        space = {"id": "dev/sp1", "name": "x", "machine": "dev"}
+        projects = [{"name": "PAT", "members": []}, {"name": "PAT", "members": []}]
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'PAT', ['dev/a1'], {{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}})")
+        self.assertEqual(got[0]["members"], ["dev/x#dev/sp1"])
+        self.assertEqual(got[0]["agents"], ["dev/a1"])
+        self.assertEqual(got[1]["members"], [])
+        self.assertNotIn("dev/a1", got[1].get("agents", []))
+
+    def test_a_move_takes_its_agents_and_is_not_pulled_back(self):
+        space = {"id": "dev/sp1", "name": "Projects", "machine": "dev"}
+        projects = [{"name": "Prospecting", "members": ["dev/Projects#dev/sp1", "dev/Projects#dev/spDEAD"], "agents": ["dev/mnt-chief"]},
+                    {"name": "Maintenances", "members": []}]
+        live = "{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}"
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'Maintenances', ['dev/mnt-chief'], {live})")
+        self.assertEqual(got[0]["members"], [])  # its dead twin went too: it would pull it back
+        self.assertEqual(got[0]["agents"], [])
+        self.assertEqual(got[1], {"name": "Maintenances", "members": ["dev/Projects#dev/sp1"], "agents": ["dev/mnt-chief"]})
+        # Moved to Other: out of every project, its agents with it; the relink then leaves it there.
+        other = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, null, ['dev/mnt-chief'], {live})")
+        self.assertEqual(other[0]["members"], [])
+        view = {"projects": other + [{"name": "Maintenances", "members": []}], "hidden": []}
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, [{json.dumps(space)}], new Set(['dev']), new Map([['dev/sp1', ['dev/mnt-chief']]]))"))
 
     def test_a_recreated_space_goes_back_to_the_one_project_that_had_it(self):
         view = {"projects": [{"name": "Infra", "members": ["local/Bluehost#spOLD", "local/~#spX"]},
