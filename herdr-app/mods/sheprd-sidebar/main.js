@@ -221,7 +221,9 @@ function relinked(v, live, ready, keysBySpace = new Map()) {
     // key becomes its ref, once, so a later rename (the name follows the
     // folder) doesn't drop it. A key two live spaces share stays a name key.
     // The hidden list is asked first: hidden wins over a project.
-    if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
+    // Only once its machine's spaces are all known: a twin still loading
+    // would otherwise be left out of the key and fall to Other.
+    if (ready.has(s.machine ?? "local") && !out.some((keys) => keys.some((k) => isRef(k, s)))) {
       const order = [out.length - 1, ...out.slice(0, -1).map((_, i) => i)];
       const i = order.find((x) => out[x].some((k) => isNameKey(k, s)));
       const j = i == null ? -1 : out[i].findIndex((k) => isNameKey(k, s));

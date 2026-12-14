@@ -1573,6 +1573,8 @@ class RelinkTests(unittest.TestCase):
         # A key two live spaces share stays a name key.
         twins = [{"id": "sp1", "name": "Projects", "machine": None}, {"id": "sp3", "name": "Projects", "machine": None}]
         self.assertIsNone(self.run_js({"projects": [{"name": "P", "members": ["local/Projects"]}], "hidden": []}, twins))
+        # Not before its machine's spaces are all known: a twin may still be loading.
+        self.assertIsNone(self.run_js(view, live, ready=()))
         renamed = [{"id": "sp1", "name": "Projects", "machine": None}]
         self.assertEqual(self.js(f"projectOf({json.dumps(renamed[0])}, {json.dumps(out['projects'])}).name"), "Personal")
         self.assertIsNone(self.js("refId('local/C#')"))
