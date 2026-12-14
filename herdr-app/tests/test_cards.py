@@ -1441,6 +1441,22 @@ class RelinkTests(unittest.TestCase):
         live = [{"id": "dev/sp1", "name": "x", "machine": "dev"}]
         self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp1', ['dev/a1']]]))"))
 
+    def test_a_live_space_that_was_never_recreated_is_not_pulled_by_an_agent_name(self):
+        # infra's tab now runs in the Bluehost space, which B holds by name: no dead ref in A, no move.
+        view = {"projects": [{"name": "A", "members": [], "agents": ["dev/infra"]},
+                             {"name": "B", "members": ["dev/Bluehost"]}], "hidden": []}
+        live = [{"id": "dev/sp5", "name": "Bluehost", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))"))
+
+    def test_two_projects_with_one_name_take_a_move_once(self):
+        space = {"id": "dev/sp1", "name": "x", "machine": "dev"}
+        projects = [{"name": "PAT", "members": []}, {"name": "PAT", "members": []}]
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'PAT', ['dev/a1'], {{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}})")
+        self.assertEqual(got[0]["members"], ["dev/x#dev/sp1"])
+        self.assertEqual(got[0]["agents"], ["dev/a1"])
+        self.assertEqual(got[1]["members"], [])
+        self.assertNotIn("dev/a1", got[1].get("agents", []))
+
     def test_a_move_takes_its_agents_and_is_not_pulled_back(self):
         space = {"id": "dev/sp1", "name": "Projects", "machine": "dev"}
         projects = [{"name": "Prospecting", "members": ["dev/Projects#dev/sp1", "dev/Projects#dev/spDEAD"], "agents": ["dev/mnt-chief"]},

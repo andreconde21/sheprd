@@ -145,12 +145,14 @@ const deadRef = (key, live) => {
 // dead refs with its name: those would pull it back on the next relink.
 function placed(projects, space, name, keys, live) {
   const sameName = (k) => k.includes("#") && k.slice(0, k.indexOf("#")).toLowerCase() === spaceKey(space).toLowerCase();
-  return projects.map((x) => {
+  // Two projects can share a name: the first one takes it.
+  const target = name == null ? -1 : projects.findIndex((x) => x.name === name);
+  return projects.map((x, i) => {
     const had = (x.members ?? []).some((k) => names(k, space));
     let members = untie(x.members ?? [], space);
-    if (had && x.name !== name) members = members.filter((k) => !(sameName(k) && deadRef(k, live)));
+    if (had && i !== target) members = members.filter((k) => !(sameName(k) && deadRef(k, live)));
     const agents = (x.agents ?? []).filter((k) => !keys.includes(k));
-    if (x.name !== name) return { ...x, members, ...(x.agents || keys.length ? { agents } : {}) };
+    if (i !== target) return { ...x, members, ...(x.agents || keys.length ? { agents } : {}) };
     return { ...x, members: [...members, spaceRef(space)], agents: [...agents, ...keys].slice(-200) };
   });
 }
@@ -206,17 +208,16 @@ function relinked(v, live, ready, keysBySpace = new Map()) {
   let moved = false;
   for (const s of live) {
     const want = spaceKey(s).toLowerCase();
-    // First its agents: a space holding an agent moved by hand into exactly
-    // one project goes there (a ref, which wins over name keys and match
-    // words), whatever its name or other dead refs say.
+    // First its agents: a recreated space (no ref names it) holding an agent
+    // moved by hand into exactly one project takes that project's dead ref
+    // with its name, whatever other dead refs, name keys or match words say.
+    // A live space that was never recreated is never moved this way.
     if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
       const mine = keysBySpace.get(s.id) ?? [];
       const homes = mine.length ? v.projects.map((p, i) => i).filter((i) => (v.projects[i].agents ?? []).some((k) => mine.includes(k))) : [];
-      if (homes.length === 1) {
-        const i = homes[0];
-        const j = out[i].findIndex((k) => dead(k) && nameOf(k) === want);
-        if (j >= 0) out[i][j] = spaceRef(s);
-        else out[i].push(spaceRef(s));
+      const j = homes.length === 1 ? out[homes[0]].findIndex((k) => dead(k) && nameOf(k) === want) : -1;
+      if (j >= 0) {
+        out[homes[0]][j] = spaceRef(s);
         moved = true;
         continue;
       }
@@ -971,7 +972,10 @@ export default class SheprdSidebar extends View {
       if (!a) return now - b.at < 60000;
       if (b.tab && /^\d+$/.test(a.tab_name ?? "")) run("tab.rename", { id: a.tab, name: b.tab });
       const space = spaceById.get(a.space);
-      if (b.project && space && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
+      // Only a space no project holds by ref (a new one): one that is still
+      // there keeps where it was put since, not where it was at close time.
+      const placedByRef = space && projects.some((x) => (x.members ?? []).some((k) => isRef(k, space)));
+      if (b.project && space && !placedByRef && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
       return false;
     });
     if (left.length !== back.length) setShared("sheprd.back", left);
