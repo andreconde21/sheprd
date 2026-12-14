@@ -632,6 +632,20 @@ function keepUnseen(old, order) {
   return out;
 }
 
+// filter:begin (run in node by tests/test_cards.py)
+// Whether a row shows under [filter]. A closed agent shows only in All (when
+// the header's show closed is on): never in Marked, Needs you or Working,
+// whatever its marks. An offloaded one shows in All, and in Marked when marked.
+function inFilter(r, filter) {
+  if (r.closed) return filter === "all";
+  if (r.offloaded && filter !== "all" && !(filter === "marked" && r.marked)) return false;
+  if (filter === "needs-you" && !r.needs && !r.held) return false;
+  if (filter === "working" && r.a.status !== "working") return false;
+  if (filter === "marked" && !r.marked) return false;
+  return true;
+}
+// filter:end
+
 function busyOffload(address, on) {
   const now = new Set(/** @type {string[]} */ (shared("sheprd.offloading") ?? []));
   if (on) now.add(address);
@@ -1864,13 +1878,7 @@ export default class SheprdSidebar extends View {
     // next one is opened, so working down the queue never jumps.
     const held = v.filter === "needs-you" ? this.held : null;
     for (const r of rows) r.held = held?.address === r.a.address && !r.needs;
-    const shown = [...rows, ...ghosts].filter((r) => {
-      if ((r.offloaded || r.closed) && v.filter !== "all" && !(v.filter === "marked" && r.marked)) return false;
-      if (v.filter === "needs-you" && !r.needs && !r.held) return false;
-      if (v.filter === "working" && r.a.status !== "working") return false;
-      if (v.filter === "marked" && !r.marked) return false;
-      return true;
-    });
+    const shown = [...rows, ...ghosts].filter((r) => inFilter(r, v.filter));
 
     // Projects in their saved order, pinned first; Other last.
     const order = [...v.projects.filter((x) => x.pinned), ...v.projects.filter((x) => !x.pinned)];

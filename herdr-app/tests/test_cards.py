@@ -1399,6 +1399,33 @@ class ClosedInPlaceTests(unittest.TestCase):
         self.assertEqual(sorted(got), [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's filter block")
+class SidebarFilterTests(unittest.TestCase):
+    """Closed agents show only in All; offloaded ones in All and, when marked, in Marked."""
+
+    def shows(self, row):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// filter:begin", 1)[1].split("// filter:end", 1)[0].split("\n", 1)[1]
+        script = block + f"\nconst r = {json.dumps(row)};\nconsole.log(JSON.stringify(['all','marked','needs-you','working'].filter(f => inFilter(r, f))));"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_closed_agent_shows_only_in_all_even_when_marked_or_highlighted(self):
+        closed = {"a": {"status": "closed"}, "closed": {}, "marked": True, "highlighted": True, "needs": False}
+        self.assertEqual(self.shows(closed), ["all"])
+        self.assertEqual(self.shows({**closed, "needs": True, "held": True}), ["all"])
+
+    def test_an_offloaded_agent_shows_in_all_and_in_marked_when_marked(self):
+        off = {"a": {"status": "offloaded"}, "offloaded": {}, "marked": True, "needs": False}
+        self.assertEqual(self.shows(off), ["all", "marked"])
+        self.assertEqual(self.shows({**off, "marked": False}), ["all"])
+
+    def test_a_live_agent_follows_each_filter(self):
+        self.assertEqual(self.shows({"a": {"status": "working"}, "marked": True, "needs": False}), ["all", "marked", "working"])
+
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
 class RelinkTests(unittest.TestCase):
     """A space Herdr recreated takes over its dead ref, only when one project holds that name."""
