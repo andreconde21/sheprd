@@ -217,12 +217,16 @@ function relinked(v, live, ready, keysBySpace = new Map()) {
   let moved = false;
   for (const s of live) {
     const want = spaceKey(s).toLowerCase();
-    // Held by an old name key only: add a ref, so a later rename (the name
-    // follows the folder) doesn't drop it.
+    // Held by an old name key only, the one live space with that name: the
+    // key becomes its ref, once, so a later rename (the name follows the
+    // folder) doesn't drop it. A key two live spaces share stays a name key.
+    // The hidden list is asked first: hidden wins over a project.
     if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
-      const i = out.findIndex((keys) => keys.some((k) => isNameKey(k, s)));
-      if (i >= 0) {
-        out[i].push(spaceRef(s));
+      const order = [out.length - 1, ...out.slice(0, -1).map((_, i) => i)];
+      const i = order.find((x) => out[x].some((k) => isNameKey(k, s)));
+      const j = i == null ? -1 : out[i].findIndex((k) => isNameKey(k, s));
+      if (j >= 0 && live.filter((sp) => isNameKey(out[i][j], sp)).length === 1) {
+        out[i][j] = spaceRef(s);
         moved = true;
         continue;
       }
