@@ -113,10 +113,18 @@ function agentKeysBySpace() {
 // relink:begin (run in node by tests/test_cards.py)
 // A space's name key: its machine (`local` for this one) and its name. Two
 // spaces can share it, so the sidebar writes `spaceRef` (name key + `#` + the
-// space's id) and still reads plain name keys from older views.
+// space's id) and still reads plain name keys from older views. A ref names
+// its space by machine and id only: a space's name follows its folder (`~`,
+// then `Bank`, then `2026`), and a ref that also needed the name lost its
+// space at every cd, and the space fell to Other.
 const spaceKey = (s) => `${s?.machine ?? "local"}/${s?.name ?? ""}`;
 const spaceRef = (s) => `${spaceKey(s)}#${s?.id ?? ""}`;
-const isRef = (key, s) => Boolean(s) && key === spaceRef(s);
+const refId = (key) => {
+  const id = key.includes("#") ? key.slice(key.lastIndexOf("#") + 1) : "";
+  return id || null; // `local/C#` is a name key, not a ref
+};
+const refMachine = (key) => key.slice(0, key.indexOf("/"));
+const isRef = (key, s) => Boolean(s) && refId(key) === s.id && refMachine(key) === (s.machine ?? "local");
 const isNameKey = (key, s) => Boolean(s) && key.toLowerCase() === spaceKey(s).toLowerCase();
 const names = (key, s) => isRef(key, s) || isNameKey(key, s);
 const isHiddenSpace = (s, hidden) => hidden.some((key) => names(key, s));
@@ -135,16 +143,15 @@ function untie(keys, space) {
 }
 
 const deadRef = (key, live) => {
-  const at = key.indexOf("#");
-  if (at < 0) return false;
-  return live.ready.has(key.slice(0, key.indexOf("/"))) && !live.ids.has(key.slice(at + 1));
+  const id = refId(key);
+  return id != null && live.ready.has(refMachine(key)) && !live.ids.has(id);
 };
 
 // [projects] with [space] in project [name] (null: Other) and out of every
 // other one; its agents' [keys] move with it. A project it leaves also drops
 // dead refs with its name: those would pull it back on the next relink.
 function placed(projects, space, name, keys, live) {
-  const sameName = (k) => k.includes("#") && k.slice(0, k.indexOf("#")).toLowerCase() === spaceKey(space).toLowerCase();
+  const sameName = (k) => k.includes("#") && k.slice(0, k.lastIndexOf("#")).toLowerCase() === spaceKey(space).toLowerCase();
   // Two projects can share a name: the first one takes it.
   const target = name == null ? -1 : projects.findIndex((x) => x.name === name);
   return projects.map((x, i) => {
@@ -157,7 +164,7 @@ function placed(projects, space, name, keys, live) {
   });
 }
 
-// A space's project: the first project naming it by ref (machine/name#id), else
+// A space's project: the first project naming it by ref (its machine and id), else
 // the first naming it by machine/name (any case), else the first whose match
 // words are in its name or folder. Looked up in an index built once per
 // projects list: walking every project's members for each space cost ~9 ms a
@@ -170,7 +177,9 @@ function projectIndex(projects) {
     const byName = new Map();
     for (const p of projects) {
       for (const m of p.members ?? []) {
-        if (!byRef.has(m)) byRef.set(m, p);
+        const id = refId(m);
+        const at = id == null ? null : `${refMachine(m)}#${id}`;
+        if (at != null && !byRef.has(at)) byRef.set(at, p);
         const low = m.toLowerCase();
         if (!byName.has(low)) byName.set(low, p);
       }
@@ -184,7 +193,7 @@ function projectIndex(projects) {
 function projectOf(space, projects) {
   if (!space) return null;
   const index = projectIndex(projects);
-  const byMember = index.byRef.get(spaceRef(space)) ?? index.byName.get(spaceKey(space).toLowerCase());
+  const byMember = index.byRef.get(`${space.machine ?? "local"}#${space.id}`) ?? index.byName.get(spaceKey(space).toLowerCase());
   if (byMember) return byMember;
   const hay = `${space.name} ${space.folder ?? ""}`.toLowerCase();
   return index.words.find(([, words]) => words.some((m) => hay.includes(m)))?.[0] ?? null;
@@ -201,28 +210,44 @@ function projectOf(space, projects) {
 function relinked(v, live, ready, keysBySpace = new Map()) {
   const ids = new Set(live.map((s) => s.id));
   const dead = (key) => deadRef(key, { ids, ready });
-  const nameOf = (key) => key.slice(0, key.indexOf("#")).toLowerCase();
+  const nameOf = (key) => key.slice(0, key.lastIndexOf("#")).toLowerCase();
   const lists = [...v.projects.map((p) => p.members ?? []), v.hidden ?? []];
   const held = (s) => lists.some((keys) => keys.some((k) => names(k, s)));
   const out = lists.map((keys) => [...keys]);
   let moved = false;
   for (const s of live) {
     const want = spaceKey(s).toLowerCase();
-    // First its agents: a recreated space (no ref names it) holding an agent
-    // moved by hand into exactly one project takes that project's dead ref
-    // with its name, whatever other dead refs, name keys or match words say.
-    // A live space that was never recreated is never moved this way.
-    if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
-      const mine = keysBySpace.get(s.id) ?? [];
-      const homes = mine.length ? v.projects.map((p, i) => i).filter((i) => (v.projects[i].agents ?? []).some((k) => mine.includes(k))) : [];
-      const j = homes.length === 1 ? out[homes[0]].findIndex((k) => dead(k) && nameOf(k) === want) : -1;
-      if (j >= 0) {
-        out[homes[0]][j] = spaceRef(s);
+    // Held by an old name key only, the one live space with that name: the
+    // key becomes its ref, once, so a later rename (the name follows the
+    // folder) doesn't drop it. A key two live spaces share stays a name key.
+    // The hidden list is asked first: hidden wins over a project.
+    // Only once its machine's spaces are all known: a twin still loading
+    // would otherwise be left out of the key and fall to Other.
+    if (ready.has(s.machine ?? "local") && !out.some((keys) => keys.some((k) => isRef(k, s)))) {
+      const order = [out.length - 1, ...out.slice(0, -1).map((_, i) => i)];
+      const i = order.find((x) => out[x].some((k) => isNameKey(k, s)));
+      const j = i == null ? -1 : out[i].findIndex((k) => isNameKey(k, s));
+      if (j >= 0 && live.filter((sp) => isNameKey(out[i][j], sp)).length === 1) {
+        out[i][j] = spaceRef(s);
         moved = true;
         continue;
       }
     }
     if (held(s)) continue;
+    // First its agents: a space no project or the hidden list names (a new
+    // one: a relaunch, a resume, a core restart) holding an agent remembered
+    // in exactly one project goes there, whatever dead refs, name keys or
+    // match words say. It takes that project's dead ref with its name if
+    // there is one, else a new ref.
+    const mine = keysBySpace.get(s.id) ?? [];
+    const homes = mine.length ? v.projects.map((p, i) => i).filter((i) => (v.projects[i].agents ?? []).some((k) => mine.includes(k))) : [];
+    if (homes.length === 1) {
+      const j = out[homes[0]].findIndex((k) => dead(k) && nameOf(k) === want);
+      if (j >= 0) out[homes[0]][j] = spaceRef(s);
+      else out[homes[0]].push(spaceRef(s));
+      moved = true;
+      continue;
+    }
     const owners = out.map((keys, i) => [i, keys.findIndex((k) => dead(k) && nameOf(k) === want)]).filter(([, j]) => j >= 0);
     if (owners.length !== 1) continue;
     const [i, j] = owners[0];
@@ -236,6 +261,45 @@ function relinked(v, live, ready, keysBySpace = new Map()) {
   };
 }
 
+// [projects] with each agent remembered in the project its space is in by
+// hand (a ref or a name key, not match words), and in no other; null when
+// nothing changed. An agent that is not running keeps where it was, so a
+// space that comes back with a new id finds its project through it. Without
+// this only a move by hand wrote agents, and one placed before that, or
+// started in a placed space since, was not remembered.
+function remembered(projects, live, keysBySpace) {
+  const index = new Map();
+  projects.forEach((p, i) => {
+    for (const m of p.members ?? []) {
+      const id = refId(m);
+      const at = id == null ? `n:${m.toLowerCase()}` : `r:${refMachine(m)}#${id}`;
+      if (!index.has(at)) index.set(at, i);
+    }
+  });
+  const home = new Map();
+  const torn = new Set();
+  for (const s of live) {
+    const i = index.get(`r:${s.machine ?? "local"}#${s.id}`) ?? index.get(`n:${spaceKey(s).toLowerCase()}`);
+    if (i == null) continue;
+    for (const k of keysBySpace.get(s.id) ?? []) {
+      if (home.has(k) && home.get(k) !== i) torn.add(k);
+      home.set(k, i);
+    }
+  }
+  for (const k of torn) home.delete(k);
+  if (!home.size) return null;
+  let changed = false;
+  const out = projects.map((p, i) => {
+    const had = p.agents ?? [];
+    const kept = had.filter((k) => !home.has(k) || home.get(k) === i);
+    const add = [...home].filter(([k, at]) => at === i && !kept.includes(k)).map(([k]) => k);
+    if (kept.length === had.length && !add.length) return p;
+    changed = true;
+    return { ...p, agents: [...kept, ...add].slice(-200) };
+  });
+  return changed ? out : null;
+}
+
 // relink:end
 
 // Saves what relinked() moved, if anything.
@@ -243,22 +307,12 @@ function relink() {
   const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? "local"));
   if (shared("sheprd.view") == null) return; // not read yet
   const bySpace = agentKeysBySpace();
-  // Once per project, from before agents were remembered: the agents in the
-  // spaces it holds by ref (only a move by hand writes a ref) count as placed.
-  // Only when every machine it names is connected: one still coming up would
-  // leave its agents out for good.
-  const refs = (p) => (p.members ?? []).filter((k) => k.includes("#"));
-  const due = (p) => p.agents === undefined && refs(p).length > 0 && refs(p).every((k) => ready.has(k.slice(0, k.indexOf("/"))));
-  if (view().projects.some(due)) {
-    const live = spaces();
-    saveView({
-      projects: view().projects.map((p) => (!due(p) ? p : {
-        ...p, agents: [...new Set(live.filter((sp) => (p.members ?? []).some((k) => isRef(k, sp))).flatMap((sp) => bySpace.get(sp.id) ?? []))],
-      })),
-    });
-  }
-  const patch = relinked(view(), spaces(), ready, bySpace);
+  const live = spaces();
+  const patch = relinked(view(), live, ready, bySpace);
   if (patch) saveView(patch);
+  // Then remember who is where now, from the view as just relinked.
+  const agents = remembered(patch?.projects ?? view().projects, live, bySpace);
+  if (agents) saveView({ projects: agents });
 }
 
 // The agent menu's height: room for every project (28 px a line, plus mark,

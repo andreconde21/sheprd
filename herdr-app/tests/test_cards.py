@@ -1507,7 +1507,9 @@ class RelinkTests(unittest.TestCase):
         view = {"projects": [{"name": "A", "members": [], "agents": ["dev/infra"]},
                              {"name": "B", "members": ["dev/Bluehost"]}], "hidden": []}
         live = [{"id": "dev/sp5", "name": "Bluehost", "machine": "dev"}]
-        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))"))
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))")
+        self.assertEqual(got["projects"][0]["members"], [])  # not pulled into A
+        self.assertEqual(got["projects"][1]["members"], ["dev/Bluehost#dev/sp5"])  # B's name key became its ref
 
     def test_two_projects_with_one_name_take_a_move_once(self):
         space = {"id": "dev/sp1", "name": "x", "machine": "dev"}
@@ -1545,6 +1547,74 @@ class RelinkTests(unittest.TestCase):
         view = {"projects": [{"name": "LF", "members": ["dev/lf#dev/spOLD", "local/A#spA"]}], "hidden": []}
         self.assertIsNone(self.run_js(view, [{"id": "dev/spNEW", "name": "lf", "machine": "dev"}], ready=("local",)))
         self.assertIsNone(self.run_js(view, [{"id": "spA", "name": "A", "machine": None}, {"id": "spB", "name": "A", "machine": None}]))
+
+    def test_a_renamed_space_keeps_its_project(self):
+        # A space's name follows its folder: "~" when it was placed, "Bank" now. Same id, same project.
+        view = {"projects": [{"name": "Ops", "members": ["local/~#sp1"]}, {"name": "Personal", "members": ["local/Bank"]}], "hidden": []}
+        space = {"id": "sp1", "name": "Bank", "machine": None}
+        self.assertEqual(self.js(f"projectOf({json.dumps(space)}, {json.dumps(view['projects'])}).name"), "Ops")
+        self.assertIsNone(self.run_js(view, [space]))
+        # A move drops every ref to it, whatever name it was saved with.
+        projects = [{"name": "A", "members": ["local/~#sp1", "local/2026#sp1"]}, {"name": "B", "members": ["local/Bank#sp1"]}]
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'B', [], {{ids: new Set(['sp1']), ready: new Set(['local'])}})")
+        self.assertEqual(got[0]["members"], [])
+        self.assertEqual(got[1]["members"], ["local/Bank#sp1"])
+        # Hidden by ref stays hidden after a rename.
+        self.assertTrue(self.js(f"isHiddenSpace({json.dumps(space)}, ['local/~#sp1'])"))
+
+    def test_a_space_held_by_an_old_name_key_gets_a_ref(self):
+        view = {"projects": [{"name": "Personal", "members": ["local/Workout"]}, {"name": "X", "members": ["local/Scratch"]}],
+                "hidden": ["local/Scratch"]}
+        live = [{"id": "sp1", "name": "Workout", "machine": None}, {"id": "sp2", "name": "Scratch", "machine": None}]
+        out = self.run_js(view, live)
+        self.assertEqual(out["projects"][0]["members"], ["local/Workout#sp1"])  # the key became its ref
+        self.assertEqual(out["hidden"], ["local/Scratch#sp2"])  # hidden asked first
+        self.assertIsNone(self.run_js(out, live))  # once, then nothing grows
+        # A key two live spaces share stays a name key.
+        twins = [{"id": "sp1", "name": "Projects", "machine": None}, {"id": "sp3", "name": "Projects", "machine": None}]
+        self.assertIsNone(self.run_js({"projects": [{"name": "P", "members": ["local/Projects"]}], "hidden": []}, twins))
+        # Not before its machine's spaces are all known: a twin may still be loading.
+        self.assertIsNone(self.run_js(view, live, ready=()))
+        renamed = [{"id": "sp1", "name": "Projects", "machine": None}]
+        self.assertEqual(self.js(f"projectOf({json.dumps(renamed[0])}, {json.dumps(out['projects'])}).name"), "Personal")
+        self.assertIsNone(self.js("refId('local/C#')"))
+
+    def test_a_ref_is_its_machine_and_id(self):
+        self.assertTrue(self.js("isRef('local/a#b#sp1', {id: 'sp1', name: 'x', machine: null})"))
+        self.assertFalse(self.js("isRef('dev/x#sp1', {id: 'sp1', name: 'x', machine: null})"))
+        self.assertFalse(self.js("isRef('local/x', {id: 'sp1', name: 'x', machine: null})"))
+        self.assertEqual(self.js("projectOf({id: 'dev/sp9', name: 'Projects', machine: 'dev'}, [{name: 'A', members: ['dev/Projects#dev/sp1']}, {name: 'B', members: ['dev/Other#dev/sp9']}]).name"), "B")
+
+    def test_a_new_space_follows_its_agent_even_without_a_dead_ref(self):
+        # pros-magnet was relaunched in a new "Projects" space; Prospecting remembers it but holds no dead ref.
+        view = {"projects": [{"name": "Cockpit", "members": ["dev/Projects#dev/spA"]},
+                             {"name": "Prospecting", "members": [], "agents": ["dev/pros-magnet"]}], "hidden": []}
+        live = [{"id": "dev/spNEW", "name": "Projects", "machine": "dev"}]
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/spNEW', ['dev/pros-magnet']]]))")
+        self.assertEqual(got["projects"][1]["members"], ["dev/Projects#dev/spNEW"])
+        self.assertEqual(got["projects"][0]["members"], ["dev/Projects#dev/spA"])
+        # Hidden or held spaces are not pulled.
+        hid = dict(view, hidden=["dev/Projects#dev/spNEW"])
+        self.assertIsNone(self.js(f"relinked({json.dumps(hid)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/spNEW', ['dev/pros-magnet']]]))"))
+
+    def test_agents_are_remembered_where_their_space_was_put(self):
+        projects = [{"name": "P", "members": ["dev/Projects#dev/sp1", "dev/Old"]},
+                    {"name": "Q", "members": [], "agents": ["dev/a1", "dev/gone"]},
+                    {"name": "M", "members": [], "match": ["scratch"]}]
+        live = [{"id": "dev/sp1", "name": "Renamed", "machine": "dev"}, {"id": "dev/sp2", "name": "Old", "machine": "dev"},
+                {"id": "dev/sp3", "name": "scratch", "machine": "dev"}]
+        keys = "new Map([['dev/sp1', ['dev/a1']], ['dev/sp2', ['dev/a2']], ['dev/sp3', ['dev/a3']]])"
+        got = self.js(f"remembered({json.dumps(projects)}, {json.dumps(live)}, {keys})")
+        self.assertEqual(got[0]["agents"], ["dev/a1", "dev/a2"])  # by ref (renamed) and by name key
+        self.assertEqual(got[1]["agents"], ["dev/gone"])  # one not running stays where it was
+        self.assertNotIn("agents", got[2])  # match words are not a placement
+        self.assertIsNone(self.js(f"remembered({json.dumps(got)}, {json.dumps(live)}, {keys})"))
+        # One name in two placed spaces of different projects: left where it was.
+        torn = "new Map([['dev/sp1', ['dev/x']], ['dev/sp2', []]])"
+        two = [{"name": "P", "members": ["dev/a#dev/sp1"]}, {"name": "Q", "members": ["dev/b#dev/sp2"], "agents": ["dev/x"]}]
+        # Q's space comes first: without the tie rule the last one (P) would take dev/x.
+        live2 = [{"id": "dev/sp2", "name": "b", "machine": "dev"}, {"id": "dev/sp1", "name": "a", "machine": "dev"}]
+        self.assertIsNone(self.js(f"remembered({json.dumps(two)}, {json.dumps(live2)}, new Map([['dev/sp1', ['dev/x']], ['dev/sp2', ['dev/x']]]))"))
 
     def test_a_hidden_space_stays_hidden_after_a_restart(self):
         view = {"projects": [], "hidden": ["local/Scratch#spOLD"]}
