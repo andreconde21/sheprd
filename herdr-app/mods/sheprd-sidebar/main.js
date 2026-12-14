@@ -53,6 +53,9 @@ function toggleMarked(address) {
 // screen ahead of the document until the next start, which is the lesser harm.
 let writes = Promise.resolve();
 function saveView(patch) {
+  // Until the hub's document is read, the projects shown are empty ones:
+  // writing them would wipe every placement.
+  if (shared("sheprd.view") == null && ("projects" in patch || "hidden" in patch)) return;
   setShared("sheprd.view", { ...view(), ...patch });
   writes = writes.then(() => exec("cards", ["view-set", JSON.stringify(patch)])).then(() => {}, () => {});
 }
@@ -75,15 +78,36 @@ function moveProject(name, target, after) {
   saveView({ projects: rest });
 }
 
-// Puts [space] in project [name] (null: Other), out of every other project.
+// The agents in a space, as the view remembers them: `machine/hc name`
+// (`local` for this one). Names survive what space ids don't: a relaunch, a
+// resume or bring-back in a new space, a core restart.
+function agentKeysIn(space) {
+  if (!space) return [];
+  const names = hcNames();
+  return agents().filter((a) => a.space === space.id).map((a) => {
+    const name = names.get(a.address);
+    const at = a.address.indexOf("/");
+    return name ? `${at >= 0 ? a.address.slice(0, at) : "local"}/${name}` : null;
+  }).filter(Boolean);
+}
+
+// The live spaces' ids and the machines whose spaces are all known: what tells
+// a dead ref from one on a machine that is just offline.
+const liveIds = () => ({ ids: new Set(spaces().map((s) => s.id)), ready: new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? "local")) });
+
+// Puts [space] in project [name] (null: Other), out of every other project,
+// with its agents' names, so the placement holds when the space comes back
+// with a new id. A manual move always wins over what was there.
 function moveSpace(space, name) {
   if (!space) return;
-  saveView({
-    projects: view().projects.map((x) => {
-      const members = untie(x.members ?? [], space);
-      return x.name === name ? { ...x, members: [...members, spaceRef(space)] } : { ...x, members };
-    }),
-  });
+  saveView({ projects: placed(view().projects, space, name, agentKeysIn(space), liveIds()) });
+}
+
+// The 30 s relink, with this machine's facts.
+function agentKeysBySpace() {
+  const out = new Map();
+  for (const s of spaces()) out.set(s.id, agentKeysIn(s));
+  return out;
 }
 
 // relink:begin (run in node by tests/test_cards.py)
@@ -108,6 +132,29 @@ function untie(keys, space) {
     }
   }
   return out;
+}
+
+const deadRef = (key, live) => {
+  const at = key.indexOf("#");
+  if (at < 0) return false;
+  return live.ready.has(key.slice(0, key.indexOf("/"))) && !live.ids.has(key.slice(at + 1));
+};
+
+// [projects] with [space] in project [name] (null: Other) and out of every
+// other one; its agents' [keys] move with it. A project it leaves also drops
+// dead refs with its name: those would pull it back on the next relink.
+function placed(projects, space, name, keys, live) {
+  const sameName = (k) => k.includes("#") && k.slice(0, k.indexOf("#")).toLowerCase() === spaceKey(space).toLowerCase();
+  // Two projects can share a name: the first one takes it.
+  const target = name == null ? -1 : projects.findIndex((x) => x.name === name);
+  return projects.map((x, i) => {
+    const had = (x.members ?? []).some((k) => names(k, space));
+    let members = untie(x.members ?? [], space);
+    if (had && i !== target) members = members.filter((k) => !(sameName(k) && deadRef(k, live)));
+    const agents = (x.agents ?? []).filter((k) => !keys.includes(k));
+    if (i !== target) return { ...x, members, ...(x.agents || keys.length ? { agents } : {}) };
+    return { ...x, members: [...members, spaceRef(space)], agents: [...agents, ...keys].slice(-200) };
+  });
 }
 
 // A space's project: the first project naming it by ref (machine/name#id), else
@@ -151,22 +198,31 @@ function projectOf(space, projects) {
 // machine's spaces are known (layout "ready") and none has its id, so a
 // machine that is just offline keeps its refs. Returns the changed view
 // fields, or null when nothing moved.
-function relinked(v, live, ready) {
+function relinked(v, live, ready, keysBySpace = new Map()) {
   const ids = new Set(live.map((s) => s.id));
-  const dead = (key) => {
-    const at = key.indexOf("#");
-    if (at < 0) return false;
-    const machine = key.slice(0, key.indexOf("/"));
-    return ready.has(machine) && !ids.has(key.slice(at + 1));
-  };
+  const dead = (key) => deadRef(key, { ids, ready });
   const nameOf = (key) => key.slice(0, key.indexOf("#")).toLowerCase();
   const lists = [...v.projects.map((p) => p.members ?? []), v.hidden ?? []];
   const held = (s) => lists.some((keys) => keys.some((k) => names(k, s)));
   const out = lists.map((keys) => [...keys]);
   let moved = false;
   for (const s of live) {
-    if (held(s)) continue;
     const want = spaceKey(s).toLowerCase();
+    // First its agents: a recreated space (no ref names it) holding an agent
+    // moved by hand into exactly one project takes that project's dead ref
+    // with its name, whatever other dead refs, name keys or match words say.
+    // A live space that was never recreated is never moved this way.
+    if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
+      const mine = keysBySpace.get(s.id) ?? [];
+      const homes = mine.length ? v.projects.map((p, i) => i).filter((i) => (v.projects[i].agents ?? []).some((k) => mine.includes(k))) : [];
+      const j = homes.length === 1 ? out[homes[0]].findIndex((k) => dead(k) && nameOf(k) === want) : -1;
+      if (j >= 0) {
+        out[homes[0]][j] = spaceRef(s);
+        moved = true;
+        continue;
+      }
+    }
+    if (held(s)) continue;
     const owners = out.map((keys, i) => [i, keys.findIndex((k) => dead(k) && nameOf(k) === want)]).filter(([, j]) => j >= 0);
     if (owners.length !== 1) continue;
     const [i, j] = owners[0];
@@ -185,7 +241,23 @@ function relinked(v, live, ready) {
 // Saves what relinked() moved, if anything.
 function relink() {
   const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? "local"));
-  const patch = relinked(view(), spaces(), ready);
+  if (shared("sheprd.view") == null) return; // not read yet
+  const bySpace = agentKeysBySpace();
+  // Once per project, from before agents were remembered: the agents in the
+  // spaces it holds by ref (only a move by hand writes a ref) count as placed.
+  // Only when every machine it names is connected: one still coming up would
+  // leave its agents out for good.
+  const refs = (p) => (p.members ?? []).filter((k) => k.includes("#"));
+  const due = (p) => p.agents === undefined && refs(p).length > 0 && refs(p).every((k) => ready.has(k.slice(0, k.indexOf("/"))));
+  if (view().projects.some(due)) {
+    const live = spaces();
+    saveView({
+      projects: view().projects.map((p) => (!due(p) ? p : {
+        ...p, agents: [...new Set(live.filter((sp) => (p.members ?? []).some((k) => isRef(k, sp))).flatMap((sp) => bySpace.get(sp.id) ?? []))],
+      })),
+    });
+  }
+  const patch = relinked(view(), spaces(), ready, bySpace);
   if (patch) saveView(patch);
 }
 
@@ -930,7 +1002,10 @@ export default class SheprdSidebar extends View {
       if (!a) return now - b.at < 60000;
       if (b.tab && /^\d+$/.test(a.tab_name ?? "")) run("tab.rename", { id: a.tab, name: b.tab });
       const space = spaceById.get(a.space);
-      if (b.project && space && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
+      // Only a space no project holds by ref (a new one): one that is still
+      // there keeps where it was put since, not where it was at close time.
+      const placedByRef = space && projects.some((x) => (x.members ?? []).some((k) => isRef(k, space)));
+      if (b.project && space && !placedByRef && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
       return false;
     });
     if (left.length !== back.length) setShared("sheprd.back", left);
@@ -1294,8 +1369,8 @@ export default class SheprdSidebar extends View {
     if (!name) return;
     const space = spaces().find((s) => s.id === p.newProject.space);
     if (!space) return;
-    const projects = view().projects.map((x) => ({ ...x, members: untie(x.members ?? [], space) }));
-    projects.push({ name, members: [spaceRef(space)], match: [] });
+    const projects = placed(view().projects, space, null, agentKeysIn(space), liveIds());
+    projects.push({ name, members: [spaceRef(space)], match: [], agents: agentKeysIn(space) });
     saveView({ projects });
   }
 
@@ -1706,7 +1781,7 @@ export default class SheprdSidebar extends View {
     const added = spaces().find((s) => !joining.before.includes(s.id) && (s.machine ?? null) === joining.machine);
     if (!added && now - joining.at < 30000) return;
     setShared("sheprd.joining", null);
-    if (added) saveView({ projects: view().projects.map((x) => ({ ...x, members: x.name === joining.project ? [...untie(x.members ?? [], added), spaceRef(added)] : untie(x.members ?? [], added) })) });
+    if (added) moveSpace(added, joining.project);
   }
 
   render(cx) {
