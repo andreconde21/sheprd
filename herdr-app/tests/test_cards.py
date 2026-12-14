@@ -1381,12 +1381,25 @@ console.log(JSON.stringify(renders));"""
         # Resting on no row from the start draws nothing.
         self.assertEqual(self.hover_renders([[0, None]], 2000), [])
 
+    def test_the_hover_timer_is_registered_in_init_and_the_age_marks(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        init = source.split("  init(", 1)[1].split("\n  render(", 1)[0]
+        tick = init.split("cx.timer.every(HOVER_TICK_MS", 1)
+        self.assertEqual(len(tick), 2, "the hover timer must be registered in init")
+        self.assertIn("hoverDue(", tick[1].split("});", 1)[0])
+        self.assertIn("this.hovered = want.address", tick[1].split("});", 1)[0])
+        # Before the ☆ shows, a click on the age marks (it would else focus the row).
+        age = source.split("const age = r.marked || this.hovered === a.address", 1)[1].split("\n      // Shift", 1)[0]
+        self.assertEqual(age.count("toggleMarked(a.address)"), 2)
+
     def test_a_row_hover_does_not_redraw_by_itself(self):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
             source = handle.read()
         handler = source.split("this.hoverWant = { address: a.address", 1)[0].rsplit(".on_hover(", 1)[1]
         rest = source.split("this.hoverWant = { address: a.address", 1)[1].split("})", 1)[0]
         self.assertNotIn("notify", handler + rest)
+        self.assertNotIn("refresh", handler + rest)
 
     def test_a_render_on_unchanged_data_schedules_no_other(self):
         self.assertEqual(self.run_js("(n) => 0"), 1)

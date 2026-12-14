@@ -2120,7 +2120,15 @@ export default class SheprdSidebar extends View {
             toggleMarked(a.address);
           })
           .child(r.marked ? "★" : "☆")
-        : div().flex_none().text_size(11).text_color(t.dim).child(when ? duration(now - when) : "");
+        // The ☆ comes only once the pointer rests (hoverDue): a click on the
+        // age before that marks too, as the ☆ in its place would, and does not
+        // fall through to the row (focus).
+        : div().id(`mk-${a.address}`).flex_none().text_size(11).text_color(t.dim)
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            toggleMarked(a.address);
+          })
+          .child(when ? duration(now - when) : "");
       // Shift (or ctrl+space d): the agent's current work in bold (its card
       // summary, else what it would show without a name), then its terminal
       // code (t1d) and machine tag small, in place of the space.
