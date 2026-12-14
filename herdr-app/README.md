@@ -75,6 +75,24 @@ Claude wrote, no tool output, read from the transcript on its machine) with Brin
 agent (its title, else its first prompt; the newest session), shown as "from history".
 A space Herdr recreates with a new id goes back to its project when only one project knew that name.
 
+## Offloaded agents
+
+Offload ends an agent's Claude process to free its memory and keeps its row where it was: right-click
+a Claude row > Offload, or ctrl+space O on the focused agent (it asks first when the agent is working
+or waiting on you). The row stays in place, greyed and marked "offloaded", counted in no filter; a
+click shows what it last said and its last screen lines, saved when it was offloaded, and a big
+Resume (Enter; also ctrl+space Y on its pane, or the row's menu). An agent that runs Claude under a
+shell (almost all of them) keeps its terminal: same address, tab and hc name, and Resume types
+`claude --resume <session>` into that shell (a login shell, so dev's mise-installed claude is found).
+One that runs Claude as the terminal itself is ended, and Resume starts a login shell in a new tab of
+its space with its hc name, then types the resume there.
+
+The same from any shell, so team chiefs can offload their own lanes: `cards offload <t|name>
+[--force] [--save]`, `cards resume <t|name>`, `cards offloaded`. The record lives with the closed ones
+(`~/.local/state/sheprd/agents/`, on the agent's machine), so offloaded rows survive app and core
+restarts; `cards closed --json` lists them apart (without their saved text, which `cards preview`
+reads on demand).
+
 ## Not (yet) like sheprd
 
 - Write-back covers status, decisions and the Done line; sheprd's

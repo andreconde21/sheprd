@@ -1029,6 +1029,205 @@ class ClosedAgentTests(unittest.TestCase):
             self.assertIn(needle, js)
 
 
+class OffloadTests(unittest.TestCase):
+    """`cards offload` / `resume`: the Claude process ends, the row (and when it can, the terminal) stays."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        for target, name, value in ((cards, "AGENTS_DIR", self.dir),
+                                    (cards, "session_of_pid", lambda pid: self.sessions.get(pid))):
+            p = unittest.mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.sessions = {42: "s1"}
+        self.transcript = os.path.join(self.dir, "s1.jsonl")
+        with open(self.transcript, "w") as f:
+            for role, text in (("user", "fix the login"), ("assistant", "Fixed and pushed.")):
+                content = [{"type": "text", "text": text}]
+                f.write(json.dumps({"type": role, "message": {"content": content}, "timestamp": "2026-12-13T10:00:00Z"}) + "\n")
+
+    def terminal(self, shell=True, state="idle", pid=42, fg="claude"):
+        return {"address": "t1", "created_ms": 5, "state": "live", "title": "LF · QA", "name": "lf-qa",
+                "argv": ["bash"] if shell else ["/x/claude"], "pid": 10 if shell else 42,
+                "status": {"state": state, "app": "claude-code"}, "labels": {"herdr.space": "sp1", "herdr.tab": "tb1"},
+                "foreground": {"pid": pid, "argv": [fg, "--permission-mode", "auto", "--resume", "s0"] if fg == "claude" else [fg]},
+                "cwd": "/root/x"}
+
+    def listed(self, terminals):
+        core = unittest.mock.Mock()
+        core.call.return_value = {"terminals": terminals}
+        with unittest.mock.patch.object(cards, "Core", return_value=core):
+            return cards.agent_records()
+
+    def offload(self, t, force=False):
+        args = argparse.Namespace(terminal_ref="t1", force=force, save=False, save_timeout=4, space_name="LF",
+                                  tab_name="qa", tab_index=2, project="LF", order=3)
+        runs = []
+        def run(cmd, **_k):
+            runs.append(cmd[1] if cmd[0] != "x" else cmd)
+            return subprocess.CompletedProcess(cmd, 0, "line 1\nline 2\n", "")
+        ended = unittest.mock.Mock(return_value=True)
+        with unittest.mock.patch.object(cards, "hc_json", return_value=t), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "running_jobs", return_value=[]), \
+                unittest.mock.patch.object(cards, "find_transcript", return_value=self.transcript), \
+                unittest.mock.patch.object(cards, "end_claude", ended), \
+                unittest.mock.patch.object(cards, "wait_state", return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                cards.cmd_offload(args)
+                return "offloaded", runs, ended.called
+            except SystemExit as exit_:
+                return f"refused {exit_.code}", runs, ended.called
+
+    def test_an_idle_agent_under_a_shell_ends_only_its_claude_and_keeps_its_place(self):
+        self.assertEqual(self.offload(self.terminal()), ("offloaded", ["read"], True))
+        (rec,) = cards.read_records()
+        self.assertEqual(rec["session"], "s1")
+        self.assertTrue(rec["offload"]["in_place"])
+        self.assertEqual((rec["offload"]["tab_index"], rec["offload"]["order"], rec["offload"]["project"]), (2, 3, "LF"))
+        self.assertEqual([m["text"] for m in rec["offload"]["messages"]], ["fix the login", "Fixed and pushed."])
+        self.assertEqual(rec["offload"]["screen"], "line 1\nline 2")
+
+    def test_a_working_agent_is_asked_about_first(self):
+        self.assertEqual(self.offload(self.terminal(state="working")), ("refused 2", [], False))
+        self.assertEqual(cards.read_records(), [])
+        self.assertEqual(self.offload(self.terminal(state="working"), force=True)[0], "offloaded")
+
+    def test_claude_running_as_the_terminal_itself_ends_the_terminal(self):
+        self.assertEqual(self.offload(self.terminal(shell=False)), ("offloaded", ["read", "kill", "rm"], False))
+        self.assertFalse(cards.read_records()[0]["offload"]["in_place"])
+
+    def test_not_claude_is_refused(self):
+        self.assertEqual(self.offload(self.terminal(fg="bash", pid=10))[0], "refused 1")
+
+    def test_offloaded_rows_wait_in_place_not_under_closed_and_leave_their_text_on_the_machine(self):
+        self.offload(self.terminal())
+        shell = self.terminal(pid=10, fg="bash")
+        closed, offloaded = self.listed([shell])
+        self.assertEqual(closed, [])
+        self.assertEqual([r["key"] for r in offloaded], ["t1@5"])
+        self.assertTrue(offloaded[0]["in_place_alive"])
+        out = cards.public_offloaded(offloaded[0])
+        self.assertNotIn("argv", out)
+        self.assertNotIn("messages", out["offload"])
+        self.assertNotIn("screen", out["offload"])
+        self.assertFalse(self.listed([])[1][0]["in_place_alive"])  # its terminal went away too
+
+    def test_resumed_by_hand_it_is_an_ordinary_record_again(self):
+        self.offload(self.terminal())
+        closed, offloaded = self.listed([self.terminal()])
+        self.assertEqual((closed, offloaded), ([], []))
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def resume(self, alive):
+        self.offload(self.terminal())
+        shell = self.terminal(pid=10, fg="bash")
+        back = self.terminal()
+        sent = []
+        def run(cmd, **_k):
+            if cmd[1] == "run":
+                sent.append(("run", cmd[cmd.index("--") + 1:], "--name" in cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t9"}), "")
+            sent.append((cmd[1], cmd[2], cmd[-1]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        def get(ref, **_k):
+            return shell if alive and ref == "t1" else None
+        with unittest.mock.patch.object(cards, "agent_records", return_value=([], [r for r in cards.read_records()])), \
+                unittest.mock.patch.object(cards, "hc_json", side_effect=lambda _c, ref, **k: get(ref)), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "wait_state", return_value=back), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            cards.cmd_resume(argparse.Namespace(ref="t1"))
+        return sent, json.loads(out.getvalue())
+
+    def test_resume_types_the_same_session_into_its_own_shell(self):
+        sent, out = self.resume(alive=True)
+        self.assertEqual(sent, [("send", "t1", "claude --permission-mode auto --resume s1")])
+        self.assertEqual((out["resumed"], out["in_place"]), ("t1", True))
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def test_with_its_terminal_gone_resume_starts_a_login_shell_in_its_space_with_its_name(self):
+        sent, out = self.resume(alive=False)
+        self.assertEqual(sent[0], ("run", ["bash", "-l"], True))
+        self.assertEqual(sent[1], ("send", "t9", "claude --permission-mode auto --resume s1"))
+        self.assertEqual((out["resumed"], out["in_place"]), ("t9", False))
+        self.assertEqual(cards.read_records()[0]["brought_back_to"], "t9")
+
+    def test_preview_shows_what_it_said_when_offloaded(self):
+        self.offload(self.terminal())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cards.cmd_preview(argparse.Namespace(key="t1@5", messages=1))
+        got = json.loads(out.getvalue())
+        self.assertEqual([m["text"] for m in got["messages"]], ["Fixed and pushed."])
+        self.assertEqual(got["screen"], "line 1\nline 2")
+
+
+    def test_a_list_during_the_offload_leaves_it_alone(self):
+        # The record is written before Claude ends; a poll in between must not take it for a resume.
+        self.offload(self.terminal())
+        rec = cards.read_records()[0]
+        rec["offload_pending"] = cards.now()
+        cards.write_record(rec)
+        self.assertEqual(self.listed([self.terminal()]), ([], []))  # still running its session
+        self.assertIn("offloaded_at", cards.read_records()[0])
+        self.assertNotIn("offload_pending", self.offload_done())
+
+    def offload_done(self):
+        self.offload(self.terminal())
+        return cards.read_records()[0]
+
+    def test_another_claude_typed_into_its_shell_is_another_agent(self):
+        self.offload(self.terminal())
+        self.sessions[77] = "s-other"
+        other = self.terminal(pid=77)
+        closed, offloaded = self.listed([other])
+        self.assertEqual(closed, [])
+        self.assertEqual([r["key"] for r in offloaded], ["t1@5"])
+        self.assertTrue(offloaded[0]["address_taken"])
+        self.assertFalse(offloaded[0]["in_place_alive"])
+        # The new session's hook record moves the offloaded one aside instead of writing over it.
+        with unittest.mock.patch.object(cards, "hc_json", return_value=other), \
+                unittest.mock.patch.object(cards, "read_records", wraps=cards.read_records):
+            cards.cmd_seen(argparse.Namespace(terminal="t1", session="s-other", cwd=None, transcript=None, app=None, force=True))
+        recs = {r["session"]: r for r in cards.read_records()}
+        self.assertEqual(set(recs), {"s1", "s-other"})
+        self.assertIn("offloaded_at", recs["s1"])
+        self.assertNotEqual(recs["s1"]["key"], "t1@5")
+        self.assertNotIn("offloaded_at", recs["s-other"])
+
+    def test_the_same_session_seen_again_is_no_longer_offloaded(self):
+        self.offload(self.terminal())
+        with unittest.mock.patch.object(cards, "hc_json", return_value=self.terminal()):
+            cards.cmd_seen(argparse.Namespace(terminal="t1", session="s1", cwd=None, transcript=None, app=None, force=True))
+        (rec,) = cards.read_records()
+        self.assertNotIn("offloaded_at", rec)
+
+    def test_resumed_elsewhere_it_is_an_ordinary_record_again(self):
+        self.offload(self.terminal())
+        self.sessions[90] = "s1"
+        elsewhere = {**self.terminal(pid=90), "address": "t9", "created_ms": 99}
+        self.assertEqual(self.listed([elsewhere])[1], [])
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def test_a_shell_at_its_address_from_another_start_is_not_its_terminal(self):
+        # Same address, other created_ms (a core restart reused t1): resume must not type into it.
+        self.offload(self.terminal())
+        stranger = {**self.terminal(pid=10, fg="bash"), "created_ms": 6}
+        sent = []
+        def run(cmd, **_k):
+            sent.append(cmd[1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t9"}), "")
+        with unittest.mock.patch.object(cards, "agent_records", return_value=([], cards.read_records())), \
+                unittest.mock.patch.object(cards, "hc_json", return_value=stranger), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "wait_state", return_value=self.terminal()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cards.cmd_resume(argparse.Namespace(ref="t1"))
+        self.assertEqual(sent[0], "run")  # a new terminal, not a send into the stranger
+
+
 class ImportSessionsTests(unittest.TestCase):
     """`cards import-sessions`: past Claude sessions into the closed list, one per agent."""
 
@@ -1161,7 +1360,7 @@ console.log(renders);"""
         self.assertEqual(self.run_js("(n) => (n === 0 ? 5 : 0)"), 2)
 
 
-@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's projectOf block")
 class ProjectOfTests(unittest.TestCase):
     """A space's project: by ref first (any project), then by machine/name, then match words."""
 
@@ -1186,6 +1385,7 @@ class ProjectOfTests(unittest.TestCase):
         self.assertIsNone(self.project_of(projects, None))
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
 class RelinkTests(unittest.TestCase):
     """A space Herdr recreated takes over its dead ref, only when one project holds that name."""
 
