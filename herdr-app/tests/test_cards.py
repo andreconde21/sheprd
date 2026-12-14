@@ -1355,6 +1355,39 @@ console.log(renders);"""
         self.assertEqual(result.returncode, 0, result.stderr)
         return int(result.stdout)
 
+    def hover_renders(self, events, until):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// redraw:begin", 1)[1].split("// redraw:end", 1)[0].split("\n", 1)[1]
+        # events: [at_ms, address or null]; the hover timer ticks every HOVER_TICK_MS.
+        script = block + f"""
+const events = {json.dumps(events)};
+let want = null, hovered = null, renders = [];
+for (let now = 0; now <= {until}; now += 10) {{
+  for (const [at, address] of events) if (at === now) want = {{ address, at }};
+  if (now % HOVER_TICK_MS === 0 && hoverDue(want, hovered, now)) {{ hovered = want.address; renders.push(hovered); }}
+}}
+console.log(JSON.stringify(renders));"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_moving_the_mouse_over_the_list_redraws_once_it_rests(self):
+        # The pointer crosses 20 rows, 30 ms each, then rests on the last: one redraw, not 20.
+        crossing = [[i * 30, f"t{i}"] for i in range(20)]
+        self.assertEqual(self.hover_renders(crossing, 2000), ["t19"])
+        # Leaving the list: one more, to drop the hovered row's details and ★.
+        self.assertEqual(self.hover_renders(crossing + [[1000, None]], 2000), ["t19", None])
+        # Resting on no row from the start draws nothing.
+        self.assertEqual(self.hover_renders([[0, None]], 2000), [])
+
+    def test_a_row_hover_does_not_redraw_by_itself(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        handler = source.split("this.hoverWant = { address: a.address", 1)[0].rsplit(".on_hover(", 1)[1]
+        rest = source.split("this.hoverWant = { address: a.address", 1)[1].split("})", 1)[0]
+        self.assertNotIn("notify", handler + rest)
+
     def test_a_render_on_unchanged_data_schedules_no_other(self):
         self.assertEqual(self.run_js("(n) => 0"), 1)
 

@@ -476,6 +476,14 @@ const redrawDue = (st, now) => Boolean(st) && st.left > 0 && st.tries < REDRAW_T
 // What a finished render leaves for the timer: nothing to do when it drew
 // every row (which also resets the tries).
 const afterRender = (st, skipped, now) => (skipped > 0 ? { left: skipped, tries: st?.tries ?? 0, at: now } : { left: 0, tries: 0, at: now });
+// Hover redraws only once the pointer rests: every row the pointer crossed
+// redrew the whole list, and under load each redraw could run long, leave the
+// last projects out and bring them back on the next row (the list flashing
+// while the mouse moved over it). The hovered row's details and ★ come after
+// HOVER_REST_MS of rest; the plain tooltip needs no redraw.
+const HOVER_REST_MS = 250;
+const HOVER_TICK_MS = 120;
+const hoverDue = (want, hovered, now) => Boolean(want) && want.address !== hovered && now - want.at >= HOVER_REST_MS;
 // redraw:end
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
@@ -956,6 +964,14 @@ export default class SheprdSidebar extends View {
       const now = Date.now();
       if (!redrawDue(this.redraw, now)) return;
       this.redraw = { ...this.redraw, tries: this.redraw.tries + 1, at: now };
+      cx.notify();
+    });
+    // The hovered row, once the pointer rests on it (hoverDue): one redraw.
+    cx.timer.every(HOVER_TICK_MS, (cx) => {
+      const want = this.hoverWant;
+      if (!hoverDue(want, this.hovered, Date.now())) return;
+      this.hovered = want.address;
+      if (want.address) this.loadFacts(want.address.includes("/") ? want.address.split("/")[0] : null, cx);
       cx.notify();
     });
     this.loadClosed(cx);
@@ -2061,11 +2077,10 @@ export default class SheprdSidebar extends View {
         .tooltip(this.hovered === a.address
           ? this.details(r, now)
           : `${r.name ? `${r.name} · ` : ""}${space}${machine ? ` · ${machine}` : ""}${work !== space ? ` — ${work}` : ""}\n${pingAddress(a.address)} · Shift over the list: work and code`)
-        .on_hover((on, cx) => {
-          if (on) this.hovered = a.address;
-          else if (this.hovered === a.address) this.hovered = null;
-          if (on) this.loadFacts(a.address.includes("/") ? a.address.split("/")[0] : null, cx);
-          cx.notify();
+        // No redraw here: the hover timer draws it once the pointer rests.
+        .on_hover((on) => {
+          if (on) this.hoverWant = { address: a.address, at: Date.now() };
+          else if ((this.hoverWant?.address ?? this.hovered) === a.address) this.hoverWant = { address: null, at: Date.now() };
         })
         // Press and drag onto another project: the agent's space joins it
         // (like right-click > Move to). The click that ends a drag does nothing.
