@@ -1646,7 +1646,9 @@ export default class SheprdSidebar extends View {
     // last good one, frozen, until a render finishes. Past ROW_BUDGET_MS rows
     // are left out (and counted) so this one always finishes.
     let skipped = 0;
-    this.leftOut = 0;
+    // Set until this render reaches its end: one the host cuts off at ~50 ms
+    // leaves it set, so the 1 s timer draws again instead of leaving it frozen.
+    this.leftOut = 1;
     const budget = (item, build) => {
       if (Date.now() - now > ROW_BUDGET_MS) {
         skipped++;
@@ -1771,7 +1773,11 @@ export default class SheprdSidebar extends View {
       return out;
     };
     // The rail has no filter chips, so it shows every agent that isn't hidden.
-    if (narrow()) return this.rail(t, grouped(rows, fixed), m);
+    if (narrow()) {
+      const rail = this.rail(t, grouped(rows, fixed), m);
+      this.leftOut = 0; // the rail draws everything
+      return rail;
+    }
     const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
     this.shownOrder = list.filter((g) => !g.other).map((g) => g.project.name);
     // Every agent of each project in its order, filter or not, for a drop to
