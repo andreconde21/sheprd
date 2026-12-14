@@ -1060,9 +1060,9 @@ class OffloadTests(unittest.TestCase):
         with unittest.mock.patch.object(cards, "Core", return_value=core):
             return cards.agent_records()
 
-    def offload(self, t, force=False):
+    def offload(self, t, force=False, keep_shell=False):
         args = argparse.Namespace(terminal_ref="t1", force=force, save=False, save_timeout=4, space_name="LF",
-                                  tab_name="qa", tab_index=2, project="LF", order=3)
+                                  tab_name="qa", tab_index=2, project="LF", order=3, keep_shell=keep_shell)
         runs = []
         def run(cmd, **_k):
             runs.append(cmd[1] if cmd[0] != "x" else cmd)
@@ -1081,14 +1081,19 @@ class OffloadTests(unittest.TestCase):
             except SystemExit as exit_:
                 return f"refused {exit_.code}", runs, ended.called
 
-    def test_an_idle_agent_under_a_shell_ends_only_its_claude_and_keeps_its_place(self):
-        self.assertEqual(self.offload(self.terminal()), ("offloaded", ["read"], True))
+    def test_an_idle_agent_under_a_shell_ends_claude_then_its_terminal_and_keeps_its_place(self):
+        # One way to put an agent away: Claude ends cleanly, then its terminal (and tab) goes.
+        self.assertEqual(self.offload(self.terminal()), ("offloaded", ["read", "kill", "rm"], True))
         (rec,) = cards.read_records()
         self.assertEqual(rec["session"], "s1")
-        self.assertTrue(rec["offload"]["in_place"])
+        self.assertFalse(rec["offload"]["in_place"])
         self.assertEqual((rec["offload"]["tab_index"], rec["offload"]["order"], rec["offload"]["project"]), (2, 3, "LF"))
         self.assertEqual([m["text"] for m in rec["offload"]["messages"]], ["fix the login", "Fixed and pushed."])
         self.assertEqual(rec["offload"]["screen"], "line 1\nline 2")
+
+    def test_keep_shell_ends_only_its_claude(self):
+        self.assertEqual(self.offload(self.terminal(), keep_shell=True), ("offloaded", ["read"], True))
+        self.assertTrue(cards.read_records()[0]["offload"]["in_place"])
 
     def test_a_working_agent_is_asked_about_first(self):
         self.assertEqual(self.offload(self.terminal(state="working")), ("refused 2", [], False))

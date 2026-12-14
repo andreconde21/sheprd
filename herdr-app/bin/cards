@@ -1807,10 +1807,10 @@ def end_claude(terminal, pid):
 
 
 def cmd_offload(args):
-    """Save where an agent is and what it last said, then end its Claude process. A terminal that
-    runs Claude under a shell keeps running (the shell: same address, tab and hc name), so `cards
-    resume` types the resume into it; one that runs Claude itself is ended, and resume starts a new
-    one in its space."""
+    """Save where an agent is and what it last said, then end its Claude process and its terminal
+    (its tab goes; its row waits in the app), and `cards resume` starts it in a new tab of its space,
+    with its hc name. With --keep-shell a terminal that runs Claude under a shell keeps running
+    (same address, tab and hc name), and resume types the resume into it."""
     terminal = args.terminal_ref
     t = hc_json("get", terminal, timeout=5) or fail(f"no terminal {terminal}")
     if t.get("state") != "live":
@@ -1826,7 +1826,8 @@ def cmd_offload(args):
     pid, prog = fg_of(t)
     if prog != "claude" or session_of_pid(pid) != session:
         fail(f"{terminal} no longer runs that session; not offloaded")
-    in_place = os.path.basename(((t.get("argv") or [""])[0]) or "") in SHELLS and t.get("pid") != pid
+    shell = os.path.basename(((t.get("argv") or [""])[0]) or "") in SHELLS and t.get("pid") != pid
+    in_place = shell and bool(getattr(args, "keep_shell", False))
     key = f"{t['address']}@{t.get('created_ms') or 0}"
     old = next((r for r in read_records() if r["key"] == key), None)
     rec = record_from(t, session=session, old=old)
@@ -1852,6 +1853,8 @@ def cmd_offload(args):
             unload(rec)
             fail(f"{terminal}: Claude did not end; it is not offloaded")
     else:
+        if shell:
+            end_claude(terminal, pid)  # let Claude end cleanly first; the kill below ends it anyway
         subprocess.run([hc_binary(), "kill", terminal], capture_output=True, timeout=15)
         wait_state(terminal, lambda x: not x or x.get("state") != "live", 20)
         subprocess.run([hc_binary(), "rm", terminal], capture_output=True, timeout=15)
@@ -2421,6 +2424,7 @@ def main():
     p.add_argument("--tab-index", type=int)
     p.add_argument("--project")
     p.add_argument("--order", type=int, help="its place in its project's list (for apps)")
+    p.add_argument("--keep-shell", action="store_true", help="keep its terminal's shell (and tab): resume types into it")
     p.set_defaults(func=cmd_offload)
 
     p = sub.add_parser("offloaded", help="offloaded agents waiting to be resumed")
