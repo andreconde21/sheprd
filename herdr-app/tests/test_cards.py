@@ -1326,6 +1326,40 @@ class ImportSessionsTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in cards.transcript_tail(path, 1)], [got[2]["text"]])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's redraw block")
+class RedrawTests(unittest.TestCase):
+    """The sidebar never redraws itself in a loop: a render on unchanged data schedules nothing."""
+
+    def run_js(self, steps):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// redraw:begin", 1)[1].split("// redraw:end", 1)[0].split("\n", 1)[1]
+        # Simulates the 1 s timer for 60 s: each tick that is due renders again, skipping steps(n) rows.
+        script = block + f"""
+const skipsOf = {steps};
+let st = afterRender(undefined, skipsOf(0), 0), renders = 1;
+for (let now = 1000; now <= 60000; now += 1000) {{
+  if (!redrawDue(st, now)) continue;
+  st = {{ ...st, tries: st.tries + 1, at: now }};
+  st = afterRender(st, skipsOf(renders), now);
+  renders++;
+}}
+console.log(renders);"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return int(result.stdout)
+
+    def test_a_render_on_unchanged_data_schedules_no_other(self):
+        self.assertEqual(self.run_js("(n) => 0"), 1)
+
+    def test_a_render_that_keeps_running_long_redraws_only_a_few_times(self):
+        # Every render skips rows (a loaded machine): 1 + REDRAW_TRIES renders in a minute, not 60.
+        self.assertEqual(self.run_js("(n) => 5"), 3)
+
+    def test_rows_left_out_once_come_back_with_one_redraw(self):
+        self.assertEqual(self.run_js("(n) => (n === 0 ? 5 : 0)"), 2)
+
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's projectOf block")
 class ProjectOfTests(unittest.TestCase):
     """A space's project: by ref first (any project), then by machine/name, then match words."""
