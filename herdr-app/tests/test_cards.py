@@ -1025,8 +1025,213 @@ class ClosedAgentTests(unittest.TestCase):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as f:
             js = f.read()
         for needle in ('"close", terminal, "--save"', '"bring-back", row.rec.key', '"forget", row.rec.key',
-                       '"closed", "--json"', "Close, keep for later", "closedSection("):
+                       '"closed", "--json"', "Close, keep for later", "closedAgents(", "this.closedRow(t, r, detailed"):
             self.assertIn(needle, js)
+
+
+class OffloadTests(unittest.TestCase):
+    """`cards offload` / `resume`: the Claude process ends, the row (and when it can, the terminal) stays."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        for target, name, value in ((cards, "AGENTS_DIR", self.dir),
+                                    (cards, "session_of_pid", lambda pid: self.sessions.get(pid))):
+            p = unittest.mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.sessions = {42: "s1"}
+        self.transcript = os.path.join(self.dir, "s1.jsonl")
+        with open(self.transcript, "w") as f:
+            for role, text in (("user", "fix the login"), ("assistant", "Fixed and pushed.")):
+                content = [{"type": "text", "text": text}]
+                f.write(json.dumps({"type": role, "message": {"content": content}, "timestamp": "2026-12-13T10:00:00Z"}) + "\n")
+
+    def terminal(self, shell=True, state="idle", pid=42, fg="claude"):
+        return {"address": "t1", "created_ms": 5, "state": "live", "title": "LF · QA", "name": "lf-qa",
+                "argv": ["bash"] if shell else ["/x/claude"], "pid": 10 if shell else 42,
+                "status": {"state": state, "app": "claude-code"}, "labels": {"herdr.space": "sp1", "herdr.tab": "tb1"},
+                "foreground": {"pid": pid, "argv": [fg, "--permission-mode", "auto", "--resume", "s0"] if fg == "claude" else [fg]},
+                "cwd": "/root/x"}
+
+    def listed(self, terminals):
+        core = unittest.mock.Mock()
+        core.call.return_value = {"terminals": terminals}
+        with unittest.mock.patch.object(cards, "Core", return_value=core):
+            return cards.agent_records()
+
+    def offload(self, t, force=False):
+        args = argparse.Namespace(terminal_ref="t1", force=force, save=False, save_timeout=4, space_name="LF",
+                                  tab_name="qa", tab_index=2, project="LF", order=3)
+        runs = []
+        def run(cmd, **_k):
+            runs.append(cmd[1] if cmd[0] != "x" else cmd)
+            return subprocess.CompletedProcess(cmd, 0, "line 1\nline 2\n", "")
+        ended = unittest.mock.Mock(return_value=True)
+        with unittest.mock.patch.object(cards, "hc_json", return_value=t), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "running_jobs", return_value=[]), \
+                unittest.mock.patch.object(cards, "find_transcript", return_value=self.transcript), \
+                unittest.mock.patch.object(cards, "end_claude", ended), \
+                unittest.mock.patch.object(cards, "wait_state", return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                cards.cmd_offload(args)
+                return "offloaded", runs, ended.called
+            except SystemExit as exit_:
+                return f"refused {exit_.code}", runs, ended.called
+
+    def test_an_idle_agent_under_a_shell_ends_only_its_claude_and_keeps_its_place(self):
+        self.assertEqual(self.offload(self.terminal()), ("offloaded", ["read"], True))
+        (rec,) = cards.read_records()
+        self.assertEqual(rec["session"], "s1")
+        self.assertTrue(rec["offload"]["in_place"])
+        self.assertEqual((rec["offload"]["tab_index"], rec["offload"]["order"], rec["offload"]["project"]), (2, 3, "LF"))
+        self.assertEqual([m["text"] for m in rec["offload"]["messages"]], ["fix the login", "Fixed and pushed."])
+        self.assertEqual(rec["offload"]["screen"], "line 1\nline 2")
+
+    def test_a_working_agent_is_asked_about_first(self):
+        self.assertEqual(self.offload(self.terminal(state="working")), ("refused 2", [], False))
+        self.assertEqual(cards.read_records(), [])
+        self.assertEqual(self.offload(self.terminal(state="working"), force=True)[0], "offloaded")
+
+    def test_claude_running_as_the_terminal_itself_ends_the_terminal(self):
+        self.assertEqual(self.offload(self.terminal(shell=False)), ("offloaded", ["read", "kill", "rm"], False))
+        self.assertFalse(cards.read_records()[0]["offload"]["in_place"])
+
+    def test_not_claude_is_refused(self):
+        self.assertEqual(self.offload(self.terminal(fg="bash", pid=10))[0], "refused 1")
+
+    def test_offloaded_rows_wait_in_place_not_under_closed_and_leave_their_text_on_the_machine(self):
+        self.offload(self.terminal())
+        shell = self.terminal(pid=10, fg="bash")
+        closed, offloaded = self.listed([shell])
+        self.assertEqual(closed, [])
+        self.assertEqual([r["key"] for r in offloaded], ["t1@5"])
+        self.assertTrue(offloaded[0]["in_place_alive"])
+        out = cards.public_offloaded(offloaded[0])
+        self.assertNotIn("argv", out)
+        self.assertNotIn("messages", out["offload"])
+        self.assertNotIn("screen", out["offload"])
+        self.assertFalse(self.listed([])[1][0]["in_place_alive"])  # its terminal went away too
+
+    def test_resumed_by_hand_it_is_an_ordinary_record_again(self):
+        self.offload(self.terminal())
+        closed, offloaded = self.listed([self.terminal()])
+        self.assertEqual((closed, offloaded), ([], []))
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def resume(self, alive):
+        self.offload(self.terminal())
+        shell = self.terminal(pid=10, fg="bash")
+        back = self.terminal()
+        sent = []
+        def run(cmd, **_k):
+            if cmd[1] == "run":
+                sent.append(("run", cmd[cmd.index("--") + 1:], "--name" in cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t9"}), "")
+            sent.append((cmd[1], cmd[2], cmd[-1]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        def get(ref, **_k):
+            return shell if alive and ref == "t1" else None
+        with unittest.mock.patch.object(cards, "agent_records", return_value=([], [r for r in cards.read_records()])), \
+                unittest.mock.patch.object(cards, "hc_json", side_effect=lambda _c, ref, **k: get(ref)), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "wait_state", return_value=back), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            cards.cmd_resume(argparse.Namespace(ref="t1"))
+        return sent, json.loads(out.getvalue())
+
+    def test_resume_types_the_same_session_into_its_own_shell(self):
+        sent, out = self.resume(alive=True)
+        self.assertEqual(sent, [("send", "t1", "claude --permission-mode auto --resume s1")])
+        self.assertEqual((out["resumed"], out["in_place"]), ("t1", True))
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def test_with_its_terminal_gone_resume_starts_a_login_shell_in_its_space_with_its_name(self):
+        sent, out = self.resume(alive=False)
+        self.assertEqual(sent[0], ("run", ["bash", "-l"], True))
+        self.assertEqual(sent[1], ("send", "t9", "claude --permission-mode auto --resume s1"))
+        self.assertEqual((out["resumed"], out["in_place"]), ("t9", False))
+        self.assertEqual(cards.read_records()[0]["brought_back_to"], "t9")
+
+    def test_preview_shows_what_it_said_when_offloaded(self):
+        self.offload(self.terminal())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cards.cmd_preview(argparse.Namespace(key="t1@5", messages=1))
+        got = json.loads(out.getvalue())
+        self.assertEqual([m["text"] for m in got["messages"]], ["Fixed and pushed."])
+        self.assertEqual(got["screen"], "line 1\nline 2")
+
+
+    def test_a_list_during_the_offload_leaves_it_alone(self):
+        # The record is written before Claude ends; a poll in between must not take it for a resume.
+        self.offload(self.terminal())
+        rec = cards.read_records()[0]
+        rec["offload_pending"] = cards.now()
+        cards.write_record(rec)
+        self.assertEqual(self.listed([self.terminal()]), ([], []))  # still running its session
+        self.assertIn("offloaded_at", cards.read_records()[0])
+        self.assertNotIn("offload_pending", self.offload_done())
+
+    def offload_done(self):
+        self.offload(self.terminal())
+        return cards.read_records()[0]
+
+    def test_another_claude_typed_into_its_shell_is_another_agent(self):
+        self.offload(self.terminal())
+        self.sessions[77] = "s-other"
+        other = self.terminal(pid=77)
+        closed, offloaded = self.listed([other])
+        self.assertEqual(closed, [])
+        self.assertEqual([r["key"] for r in offloaded], ["t1@5"])
+        self.assertTrue(offloaded[0]["address_taken"])
+        self.assertFalse(offloaded[0]["in_place_alive"])
+        # The new session's hook record moves the offloaded one aside instead of writing over it.
+        with unittest.mock.patch.object(cards, "hc_json", return_value=other), \
+                unittest.mock.patch.object(cards, "read_records", wraps=cards.read_records):
+            cards.cmd_seen(argparse.Namespace(terminal="t1", session="s-other", cwd=None, transcript=None, app=None, force=True))
+        recs = {r["session"]: r for r in cards.read_records()}
+        self.assertEqual(set(recs), {"s1", "s-other"})
+        self.assertIn("offloaded_at", recs["s1"])
+        self.assertNotEqual(recs["s1"]["key"], "t1@5")
+        self.assertNotIn("offloaded_at", recs["s-other"])
+
+    def test_the_same_session_seen_again_is_no_longer_offloaded(self):
+        self.offload(self.terminal())
+        with unittest.mock.patch.object(cards, "hc_json", return_value=self.terminal()):
+            cards.cmd_seen(argparse.Namespace(terminal="t1", session="s1", cwd=None, transcript=None, app=None, force=True))
+        (rec,) = cards.read_records()
+        self.assertNotIn("offloaded_at", rec)
+
+    def test_resumed_elsewhere_it_is_an_ordinary_record_again(self):
+        self.offload(self.terminal())
+        self.sessions[90] = "s1"
+        elsewhere = {**self.terminal(pid=90), "address": "t9", "created_ms": 99}
+        self.assertEqual(self.listed([elsewhere])[1], [])
+        self.assertNotIn("offloaded_at", cards.read_records()[0])
+
+    def test_a_shell_at_its_address_from_another_start_is_not_its_terminal(self):
+        # Same address, other created_ms (a core restart reused t1): resume must not type into it.
+        self.offload(self.terminal())
+        stranger = {**self.terminal(pid=10, fg="bash"), "created_ms": 6}
+        sent = []
+        def run(cmd, **_k):
+            sent.append(cmd[1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t9"}), "")
+        with unittest.mock.patch.object(cards, "agent_records", return_value=([], cards.read_records())), \
+                unittest.mock.patch.object(cards, "hc_json", return_value=stranger), \
+                unittest.mock.patch.object(cards.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(cards, "wait_state", return_value=self.terminal()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cards.cmd_resume(argparse.Namespace(ref="t1"))
+        self.assertEqual(sent[0], "run")  # a new terminal, not a send into the stranger
+
+
+class ViewKeysTests(unittest.TestCase):
+    def test_the_show_closed_toggle_is_a_view_key(self):
+        # The header's show-closed button writes it with `cards view-set`.
+        self.assertIn("show_closed", cards.VIEW_KEYS)
 
 
 class ImportSessionsTests(unittest.TestCase):
@@ -1127,6 +1332,134 @@ class ImportSessionsTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in cards.transcript_tail(path, 1)], [got[2]["text"]])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's redraw block")
+class RedrawTests(unittest.TestCase):
+    """The sidebar never redraws itself in a loop: a render on unchanged data schedules nothing."""
+
+    def run_js(self, steps):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// redraw:begin", 1)[1].split("// redraw:end", 1)[0].split("\n", 1)[1]
+        # Simulates the 1 s timer for 60 s: each tick that is due renders again, skipping steps(n) rows.
+        script = block + f"""
+const skipsOf = {steps};
+let st = afterRender(undefined, skipsOf(0), 0), renders = 1;
+for (let now = 1000; now <= 60000; now += 1000) {{
+  if (!redrawDue(st, now)) continue;
+  st = {{ ...st, tries: st.tries + 1, at: now }};
+  st = afterRender(st, skipsOf(renders), now);
+  renders++;
+}}
+console.log(renders);"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return int(result.stdout)
+
+    def test_a_render_on_unchanged_data_schedules_no_other(self):
+        self.assertEqual(self.run_js("(n) => 0"), 1)
+
+    def test_a_render_that_keeps_running_long_redraws_only_a_few_times(self):
+        # Every render skips rows (a loaded machine): 1 + REDRAW_TRIES renders in a minute, not 60.
+        self.assertEqual(self.run_js("(n) => 5"), 3)
+
+    def test_rows_left_out_once_come_back_with_one_redraw(self):
+        self.assertEqual(self.run_js("(n) => (n === 0 ? 5 : 0)"), 2)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's projectOf block")
+class ProjectOfTests(unittest.TestCase):
+    """A space's project: by ref first (any project), then by machine/name, then match words."""
+
+    def project_of(self, projects, space):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source[source.index("const spaceKey ="):source.index("// A space Herdr recreates")]
+        script = block + f"\nconst ps = {json.dumps(projects)};\nconsole.log(JSON.stringify(projectOf({json.dumps(space)}, ps)?.name ?? null));"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_ref_wins_over_an_earlier_projects_name_key(self):
+        projects = [{"name": "A", "members": ["local/api"]}, {"name": "B", "members": ["local/api#sp1"]}]
+        self.assertEqual(self.project_of(projects, {"id": "sp1", "name": "api", "machine": None}), "B")
+        self.assertEqual(self.project_of(projects, {"id": "sp2", "name": "API", "machine": None}), "A")
+
+    def test_match_words_then_nothing(self):
+        projects = [{"name": "LF", "members": [], "match": ["lf-seguros"]}]
+        self.assertEqual(self.project_of(projects, {"id": None, "name": "", "machine": "dev", "folder": "/root/Projects/LF-Seguros-Web"}), "LF")
+        self.assertIsNone(self.project_of(projects, {"id": "x", "name": "other", "machine": None, "folder": "/tmp"}))
+        self.assertIsNone(self.project_of(projects, None))
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's closedAgents block")
+class ClosedInPlaceTests(unittest.TestCase):
+    """Closed agents become rows where they were: an id of their own, their space only while it lives."""
+
+    def closed_agents(self, crows, taken):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        ghost = next(line for line in source.splitlines() if line.startswith("const ghostAddress ="))
+        block = source[source.index("function closedAgents("):source.index("function busyOffload(")]
+        script = (ghost + "\n" + block + f"\nconsole.log(JSON.stringify(closedAgents({json.dumps(crows)}, new Set({json.dumps(taken)})).map(a => [a.address, a.space, a.closed.project])));")
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def row(self, terminal, born, machine="local", alive=True, project="P"):
+        rec = {"key": f"{terminal}@{born}", "terminal": terminal, "born": born, "labels": {"herdr.space": "sp1", "herdr.tab": "tb1"}}
+        return {"machine": machine, "rec": rec, "project": project, "spaceName": "api", "spaceAlive": alive}
+
+    def test_its_old_address_while_free_else_address_and_born(self):
+        # Newest first: the agent that closed last keeps the plain address.
+        got = self.closed_agents([self.row("t1", 5), self.row("t1", 9), self.row("t2", 3)], ["t2"])
+        self.assertEqual([a[0] for a in got], ["t1", "t1#5", "t2#3"])
+
+    def keep_unseen(self, old, order):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source[source.index("function keepUnseen("):source.index("function busyOffload(")]
+        result = subprocess.run(["node", "-e", block + f"\nconsole.log(JSON.stringify(keepUnseen({json.dumps(old)}, {json.dumps(order)})));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_drag_keeps_the_entries_it_could_not_see(self):
+        # t2 was hidden (closed rows off): it stays after t1, where it was; t9#4 stand-ins are dropped.
+        self.assertEqual(self.keep_unseen(["t1", "t2", "t3", "t9#4"], ["t3", "t1"]), ["t3", "t1", "t2"])
+        self.assertEqual(self.keep_unseen(["t2", "t1"], ["t1", "t5#2"]), ["t2", "t1"])
+
+    def test_a_remote_agent_keeps_its_machine_and_a_dead_space_leaves_only_its_project(self):
+        got = self.closed_agents([self.row("t4", 1, machine="dev"), self.row("t5", 2, alive=False, project="LF")], [])
+        self.assertEqual(sorted(got), [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's filter block")
+class SidebarFilterTests(unittest.TestCase):
+    """Closed agents show only in All; offloaded ones in All and, when marked, in Marked."""
+
+    def shows(self, row):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// filter:begin", 1)[1].split("// filter:end", 1)[0].split("\n", 1)[1]
+        script = block + f"\nconst r = {json.dumps(row)};\nconsole.log(JSON.stringify(['all','marked','needs-you','working'].filter(f => inFilter(r, f))));"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_closed_agent_shows_only_in_all_even_when_marked_or_highlighted(self):
+        closed = {"a": {"status": "closed"}, "closed": {}, "marked": True, "highlighted": True, "needs": False}
+        self.assertEqual(self.shows(closed), ["all"])
+        self.assertEqual(self.shows({**closed, "needs": True, "held": True}), ["all"])
+
+    def test_an_offloaded_agent_shows_in_all_and_in_marked_when_marked(self):
+        off = {"a": {"status": "offloaded"}, "offloaded": {}, "marked": True, "needs": False}
+        self.assertEqual(self.shows(off), ["all", "marked"])
+        self.assertEqual(self.shows({**off, "marked": False}), ["all"])
+
+    def test_a_live_agent_follows_each_filter(self):
+        self.assertEqual(self.shows({"a": {"status": "working"}, "marked": True, "needs": False}), ["all", "marked", "working"])
+
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
 class RelinkTests(unittest.TestCase):
     """A space Herdr recreated takes over its dead ref, only when one project holds that name."""
@@ -1140,6 +1473,65 @@ class RelinkTests(unittest.TestCase):
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def js(self, expr):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// relink:begin", 1)[1].split("// relink:end", 1)[0].split("\n", 1)[1]
+        result = subprocess.run(["node", "-e", "const spaces = () => [];\n" + block + f"\nconsole.log(JSON.stringify({expr}));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_recreated_space_follows_its_agent_even_when_its_name_is_ambiguous(self):
+        # mnt-chief's space "Projects" got a new id; dead "Projects" refs sit in two projects,
+        # so the name rule gives up, but its agent was placed by hand in Maintenances.
+        view = {"projects": [
+            {"name": "Cockpit", "members": ["dev/Projects#dev/spA"]},
+            {"name": "Prospecting", "members": ["dev/Projects#dev/spB"], "match": ["projects"]},
+            {"name": "Maintenances", "members": ["dev/Projects#dev/spOLD"], "agents": ["dev/mnt-chief"]}], "hidden": []}
+        live = [{"id": "dev/spNEW", "name": "Projects", "machine": "dev"}]
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/spNEW', ['dev/mnt-chief']]]))")
+        self.assertEqual(got["projects"][2]["members"], ["dev/Projects#dev/spNEW"])
+        self.assertEqual(got["projects"][0]["members"], ["dev/Projects#dev/spA"])
+        # Without its agent's name it stays put (ambiguous): nothing moves.
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']))"))
+
+    def test_a_space_already_placed_by_ref_is_left_alone(self):
+        view = {"projects": [{"name": "A", "members": ["dev/x#dev/sp1"]}, {"name": "B", "members": [], "agents": ["dev/a1"]}], "hidden": []}
+        live = [{"id": "dev/sp1", "name": "x", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp1', ['dev/a1']]]))"))
+
+    def test_a_live_space_that_was_never_recreated_is_not_pulled_by_an_agent_name(self):
+        # infra's tab now runs in the Bluehost space, which B holds by name: no dead ref in A, no move.
+        view = {"projects": [{"name": "A", "members": [], "agents": ["dev/infra"]},
+                             {"name": "B", "members": ["dev/Bluehost"]}], "hidden": []}
+        live = [{"id": "dev/sp5", "name": "Bluehost", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp5', ['dev/infra']]]))"))
+
+    def test_two_projects_with_one_name_take_a_move_once(self):
+        space = {"id": "dev/sp1", "name": "x", "machine": "dev"}
+        projects = [{"name": "PAT", "members": []}, {"name": "PAT", "members": []}]
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'PAT', ['dev/a1'], {{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}})")
+        self.assertEqual(got[0]["members"], ["dev/x#dev/sp1"])
+        self.assertEqual(got[0]["agents"], ["dev/a1"])
+        self.assertEqual(got[1]["members"], [])
+        self.assertNotIn("dev/a1", got[1].get("agents", []))
+
+    def test_a_move_takes_its_agents_and_is_not_pulled_back(self):
+        space = {"id": "dev/sp1", "name": "Projects", "machine": "dev"}
+        projects = [{"name": "Prospecting", "members": ["dev/Projects#dev/sp1", "dev/Projects#dev/spDEAD"], "agents": ["dev/mnt-chief"]},
+                    {"name": "Maintenances", "members": []}]
+        live = "{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}"
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'Maintenances', ['dev/mnt-chief'], {live})")
+        self.assertEqual(got[0]["members"], [])  # its dead twin went too: it would pull it back
+        self.assertEqual(got[0]["agents"], [])
+        self.assertEqual(got[1], {"name": "Maintenances", "members": ["dev/Projects#dev/sp1"], "agents": ["dev/mnt-chief"]})
+        # Moved to Other: out of every project, its agents with it; the relink then leaves it there.
+        other = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, null, ['dev/mnt-chief'], {live})")
+        self.assertEqual(other[0]["members"], [])
+        view = {"projects": other + [{"name": "Maintenances", "members": []}], "hidden": []}
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, [{json.dumps(space)}], new Set(['dev']), new Map([['dev/sp1', ['dev/mnt-chief']]]))"))
 
     def test_a_recreated_space_goes_back_to_the_one_project_that_had_it(self):
         view = {"projects": [{"name": "Infra", "members": ["local/Bluehost#spOLD", "local/~#spX"]},

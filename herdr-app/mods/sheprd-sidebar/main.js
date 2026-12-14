@@ -14,7 +14,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { agents, terminals, spaces, machines, panes, run, theme, shared, setShared, openOverlay, closeOverlay, props, exec, layout, window, playSound, knownAgents, notify } from "herdr";
+import { agents, terminals, spaces, machines, panes, run, theme, shared, setShared, openOverlay, closeOverlay, props, exec, layout, window, playSound, knownAgents, notify, focused } from "herdr";
 
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // Each filter's label, and the shorter one for a narrow sidebar.
@@ -28,7 +28,7 @@ const CARDS_EVERY_MS = 5000;
 
 const EMPTY_VIEW = { projects: [], hidden: [], filter: "all", active_only: false, other_collapsed: false, density: "detailed", machine_tags: {}, marks: { unread: [], kept: [], dismissed: [], marked: [], highlighted: [] } };
 const view = () => ({ ...EMPTY_VIEW, .../** @type {object} */ (shared("sheprd.view") ?? {}) });
-const marks = () => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], ...(view().marks ?? {}) });
+const marks = (v = view()) => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], ...(v.marks ?? {}) });
 
 // A ticket-like card id (HZ-018, CAL-1189); "session" and other made-up ids are not.
 const TICKET = /^[A-Z][A-Z0-9]{1,5}-\d+$/;
@@ -53,6 +53,9 @@ function toggleMarked(address) {
 // screen ahead of the document until the next start, which is the lesser harm.
 let writes = Promise.resolve();
 function saveView(patch) {
+  // Until the hub's document is read, the projects shown are empty ones:
+  // writing them would wipe every placement.
+  if (shared("sheprd.view") == null && ("projects" in patch || "hidden" in patch)) return;
   setShared("sheprd.view", { ...view(), ...patch });
   writes = writes.then(() => exec("cards", ["view-set", JSON.stringify(patch)])).then(() => {}, () => {});
 }
@@ -75,15 +78,36 @@ function moveProject(name, target, after) {
   saveView({ projects: rest });
 }
 
-// Puts [space] in project [name] (null: Other), out of every other project.
+// The agents in a space, as the view remembers them: `machine/hc name`
+// (`local` for this one). Names survive what space ids don't: a relaunch, a
+// resume or bring-back in a new space, a core restart.
+function agentKeysIn(space) {
+  if (!space) return [];
+  const names = hcNames();
+  return agents().filter((a) => a.space === space.id).map((a) => {
+    const name = names.get(a.address);
+    const at = a.address.indexOf("/");
+    return name ? `${at >= 0 ? a.address.slice(0, at) : "local"}/${name}` : null;
+  }).filter(Boolean);
+}
+
+// The live spaces' ids and the machines whose spaces are all known: what tells
+// a dead ref from one on a machine that is just offline.
+const liveIds = () => ({ ids: new Set(spaces().map((s) => s.id)), ready: new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? "local")) });
+
+// Puts [space] in project [name] (null: Other), out of every other project,
+// with its agents' names, so the placement holds when the space comes back
+// with a new id. A manual move always wins over what was there.
 function moveSpace(space, name) {
   if (!space) return;
-  saveView({
-    projects: view().projects.map((x) => {
-      const members = untie(x.members ?? [], space);
-      return x.name === name ? { ...x, members: [...members, spaceRef(space)] } : { ...x, members };
-    }),
-  });
+  saveView({ projects: placed(view().projects, space, name, agentKeysIn(space), liveIds()) });
+}
+
+// The 30 s relink, with this machine's facts.
+function agentKeysBySpace() {
+  const out = new Map();
+  for (const s of spaces()) out.set(s.id, agentKeysIn(s));
+  return out;
 }
 
 // relink:begin (run in node by tests/test_cards.py)
@@ -110,13 +134,60 @@ function untie(keys, space) {
   return out;
 }
 
+const deadRef = (key, live) => {
+  const at = key.indexOf("#");
+  if (at < 0) return false;
+  return live.ready.has(key.slice(0, key.indexOf("/"))) && !live.ids.has(key.slice(at + 1));
+};
+
+// [projects] with [space] in project [name] (null: Other) and out of every
+// other one; its agents' [keys] move with it. A project it leaves also drops
+// dead refs with its name: those would pull it back on the next relink.
+function placed(projects, space, name, keys, live) {
+  const sameName = (k) => k.includes("#") && k.slice(0, k.indexOf("#")).toLowerCase() === spaceKey(space).toLowerCase();
+  // Two projects can share a name: the first one takes it.
+  const target = name == null ? -1 : projects.findIndex((x) => x.name === name);
+  return projects.map((x, i) => {
+    const had = (x.members ?? []).some((k) => names(k, space));
+    let members = untie(x.members ?? [], space);
+    if (had && i !== target) members = members.filter((k) => !(sameName(k) && deadRef(k, live)));
+    const agents = (x.agents ?? []).filter((k) => !keys.includes(k));
+    if (i !== target) return { ...x, members, ...(x.agents || keys.length ? { agents } : {}) };
+    return { ...x, members: [...members, spaceRef(space)], agents: [...agents, ...keys].slice(-200) };
+  });
+}
+
+// A space's project: the first project naming it by ref (machine/name#id), else
+// the first naming it by machine/name (any case), else the first whose match
+// words are in its name or folder. Looked up in an index built once per
+// projects list: walking every project's members for each space cost ~9 ms a
+// render with 60 agents.
+const projectIndexes = new WeakMap();
+function projectIndex(projects) {
+  let index = projectIndexes.get(projects);
+  if (!index) {
+    const byRef = new Map();
+    const byName = new Map();
+    for (const p of projects) {
+      for (const m of p.members ?? []) {
+        if (!byRef.has(m)) byRef.set(m, p);
+        const low = m.toLowerCase();
+        if (!byName.has(low)) byName.set(low, p);
+      }
+    }
+    const words = projects.map((p) => [p, (p.match ?? []).filter(Boolean).map((m) => m.toLowerCase())]);
+    index = { byRef, byName, words };
+    projectIndexes.set(projects, index);
+  }
+  return index;
+}
 function projectOf(space, projects) {
   if (!space) return null;
-  const byMember = projects.find((p) => (p.members ?? []).some((m) => isRef(m, space)))
-    ?? projects.find((p) => (p.members ?? []).some((m) => isNameKey(m, space)));
+  const index = projectIndex(projects);
+  const byMember = index.byRef.get(spaceRef(space)) ?? index.byName.get(spaceKey(space).toLowerCase());
   if (byMember) return byMember;
   const hay = `${space.name} ${space.folder ?? ""}`.toLowerCase();
-  return projects.find((p) => (p.match ?? []).some((m) => m && hay.includes(m.toLowerCase()))) ?? null;
+  return index.words.find(([, words]) => words.some((m) => hay.includes(m)))?.[0] ?? null;
 }
 
 // A space Herdr recreates (after a restart, say) gets a new id, so the ref the
@@ -127,22 +198,31 @@ function projectOf(space, projects) {
 // machine's spaces are known (layout "ready") and none has its id, so a
 // machine that is just offline keeps its refs. Returns the changed view
 // fields, or null when nothing moved.
-function relinked(v, live, ready) {
+function relinked(v, live, ready, keysBySpace = new Map()) {
   const ids = new Set(live.map((s) => s.id));
-  const dead = (key) => {
-    const at = key.indexOf("#");
-    if (at < 0) return false;
-    const machine = key.slice(0, key.indexOf("/"));
-    return ready.has(machine) && !ids.has(key.slice(at + 1));
-  };
+  const dead = (key) => deadRef(key, { ids, ready });
   const nameOf = (key) => key.slice(0, key.indexOf("#")).toLowerCase();
   const lists = [...v.projects.map((p) => p.members ?? []), v.hidden ?? []];
   const held = (s) => lists.some((keys) => keys.some((k) => names(k, s)));
   const out = lists.map((keys) => [...keys]);
   let moved = false;
   for (const s of live) {
-    if (held(s)) continue;
     const want = spaceKey(s).toLowerCase();
+    // First its agents: a recreated space (no ref names it) holding an agent
+    // moved by hand into exactly one project takes that project's dead ref
+    // with its name, whatever other dead refs, name keys or match words say.
+    // A live space that was never recreated is never moved this way.
+    if (!out.some((keys) => keys.some((k) => isRef(k, s)))) {
+      const mine = keysBySpace.get(s.id) ?? [];
+      const homes = mine.length ? v.projects.map((p, i) => i).filter((i) => (v.projects[i].agents ?? []).some((k) => mine.includes(k))) : [];
+      const j = homes.length === 1 ? out[homes[0]].findIndex((k) => dead(k) && nameOf(k) === want) : -1;
+      if (j >= 0) {
+        out[homes[0]][j] = spaceRef(s);
+        moved = true;
+        continue;
+      }
+    }
+    if (held(s)) continue;
     const owners = out.map((keys, i) => [i, keys.findIndex((k) => dead(k) && nameOf(k) === want)]).filter(([, j]) => j >= 0);
     if (owners.length !== 1) continue;
     const [i, j] = owners[0];
@@ -161,14 +241,30 @@ function relinked(v, live, ready) {
 // Saves what relinked() moved, if anything.
 function relink() {
   const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? "local"));
-  const patch = relinked(view(), spaces(), ready);
+  if (shared("sheprd.view") == null) return; // not read yet
+  const bySpace = agentKeysBySpace();
+  // Once per project, from before agents were remembered: the agents in the
+  // spaces it holds by ref (only a move by hand writes a ref) count as placed.
+  // Only when every machine it names is connected: one still coming up would
+  // leave its agents out for good.
+  const refs = (p) => (p.members ?? []).filter((k) => k.includes("#"));
+  const due = (p) => p.agents === undefined && refs(p).length > 0 && refs(p).every((k) => ready.has(k.slice(0, k.indexOf("/"))));
+  if (view().projects.some(due)) {
+    const live = spaces();
+    saveView({
+      projects: view().projects.map((p) => (!due(p) ? p : {
+        ...p, agents: [...new Set(live.filter((sp) => (p.members ?? []).some((k) => isRef(k, sp))).flatMap((sp) => bySpace.get(sp.id) ?? []))],
+      })),
+    });
+  }
+  const patch = relinked(view(), spaces(), ready, bySpace);
   if (patch) saveView(patch);
 }
 
 // The agent menu's height: room for every project (28 px a line, plus mark,
 // read, hide, the divider, the label, Other and New project), capped so a long
 // list scrolls instead of leaving the window.
-const MENU_FIXED = 7 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, close, divider, label, padding
+const MENU_FIXED = 8 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, offload, close, divider, label, padding
 const menuHeight = (projects) => Math.min(MENU_FIXED + 28 * (projects + 3), 560);
 
 // Where a new tab or space can go for a project (null: Other): a tab in each of
@@ -259,6 +355,8 @@ function cardsByAddress() {
   return cardsMemo;
 }
 
+const hcNames = () => new Map(terminals().filter((x) => x.name).map((x) => [x.address, x.name]));
+
 // Stores freshly loaded cards and a new revision, so every mod's memo rebuilds;
 // nothing when no machine's cards changed (null).
 function storeCards(docs) {
@@ -307,6 +405,24 @@ async function cardsJson(machine) {
 // Claude session with the same hc name in its old space (`herdr.space` label),
 // or in a new space that then joins its project.
 const CLOSED_EVERY_MS = 30000;
+// Rows are left out only once the render is this far in: the host cuts it off
+// at ~50 ms. Counted from the render's start, not the first row, but late enough
+// that a slow start (32 ms seen on a loaded omarchy, where rows then take ~4 ms)
+// still draws every row.
+const ROW_BUDGET_MS = 40;
+
+// redraw:begin (run in node by tests/test_cards.py)
+// A render that left rows out may draw again, but only a few times and spaced
+// out: under load every render can run long, and redrawing on a timer then
+// swaps the list every second (rows vanishing, the list jumping). A render
+// the host cuts off is not retried at all: it keeps its last good frame.
+const REDRAW_TRIES = 2;
+const REDRAW_GAP_MS = 3000;
+const redrawDue = (st, now) => Boolean(st) && st.left > 0 && st.tries < REDRAW_TRIES && now - st.at >= REDRAW_GAP_MS;
+// What a finished render leaves for the timer: nothing to do when it drew
+// every row (which also resets the tries).
+const afterRender = (st, skipped, now) => (skipped > 0 ? { left: skipped, tries: st?.tries ?? 0, at: now } : { left: 0, tries: 0, at: now });
+// redraw:end
 const machineOf = (key) => (key === "local" ? undefined : key);
 const closedId = (row) => `${row.machine}:${row.rec.key}`;
 const closedName = (rec) => rec.name || rec.title || rec.terminal;
@@ -318,29 +434,35 @@ function closedWhen(rec, now) {
 }
 const openPreview = (row) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 640, height: 560, props: { preview: row } });
 
+// Each machine's closed agents and offloaded ones (`cards offload`), from one
+// `cards closed --json`; a machine that fails keeps its last lists.
 async function fetchClosed(list) {
   const out = { .../** @type {object} */ (shared("sheprd.closed") ?? {}) };
+  const off = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
   const present = new Set(machines().map((m) => m.name ?? "local"));
   for (const key of Object.keys(out)) if (!present.has(key)) delete out[key];
+  for (const key of Object.keys(off)) if (!present.has(key)) delete off[key];
   await Promise.all(list.filter((m) => m.layout !== "unavailable").map(async (m) => {
     const r = await runCards(["closed", "--json"], m.name).catch(() => null);
     if (!r || r.code !== 0) return; // older cards there, or unreachable: keep the last list
     try {
-      out[m.name ?? "local"] = JSON.parse(r.stdout).agents ?? [];
+      const got = JSON.parse(r.stdout);
+      out[m.name ?? "local"] = got.agents ?? [];
+      off[m.name ?? "local"] = got.offloaded ?? [];
     } catch {
       // unreadable: keep the last list
     }
   }));
-  return out;
+  return { closed: out, offloaded: off };
 }
 
 // Closed agents with their place: the live space their label names, else the
 // project whose members still name that space, else what was recorded at close.
-function closedRows(projects, all = spaces()) {
+function closedRows(projects, all = spaces(), closed = shared("sheprd.closed")) {
   const bySpace = new Map(all.map((x) => [x.id, x]));
   const members = projects.flatMap((x) => (x.members ?? []).map((m) => [x.name, m]));
   const rows = [];
-  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {}))) {
+  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (closed ?? {}))) {
     for (const rec of list ?? []) {
       const raw = rec.labels?.["herdr.space"];
       const id = raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null;
@@ -356,6 +478,19 @@ function closedRows(projects, all = spaces()) {
   return rows;
 }
 
+// The closed rows, worked out again only when the records, the projects or
+// the spaces change: on omarchy (45 records) they took 9 ms of a render the
+// host cuts off at ~50 ms. The key lists what a row is made of; a record's
+// own fields are fixed for its key and closing time.
+let closedMemo = { key: null, rows: [] };
+function closedRowsCached(projects, all, closed) {
+  const recs = Object.entries(closed).map(([machine, list]) => `${machine}:${(list ?? []).map((r) => `${r.key}@${r.closed_at}@${r.superseded ? 1 : 0}${r.resumable ? 1 : 0}@${r.name ?? ""}`).join(",")}`);
+  const named = projects.map((p) => `${p.name}=${(p.members ?? []).join(",")}~${(p.match ?? []).join(",")}`);
+  const key = [recs.join("|"), named.join("|"), all.map((x) => `${x.id}/${x.name}/${x.machine ?? ""}/${x.folder ?? ""}`).join("|")].join("\n");
+  if (key !== closedMemo.key) closedMemo = { key, rows: closedRows(projects, all, closed) };
+  return closedMemo.rows;
+}
+
 function closedBusy(id, text) {
   const busy = { .../** @type {object} */ (shared("sheprd.closed.busy") ?? {}) };
   if (text) busy[id] = text;
@@ -369,7 +504,12 @@ function dropClosed(row) {
   setShared("sheprd.closed", all);
 }
 
-const firstLine = (r) => (r ? (r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").pop().replace(/^cards: /, "").slice(0, 160) : "could not run cards");
+const firstLine = (r) => {
+  if (!r) return "could not run cards";
+  const text = (r.stderr || r.stdout || `exit ${r.code}`).trim();
+  if (/invalid choice/.test(text)) return "cards on that machine is older: run git pull && herdr-app/install.sh there";
+  return text.split("\n").pop().replace(/^cards: /, "").slice(0, 160);
+};
 
 function bringBack(row) {
   const id = closedId(row);
@@ -425,6 +565,187 @@ function closeAgent(address, space, tabName, project) {
 }
 
 // What to run by hand for a resumable closed agent: on its machine, in its folder.
+// ---- offloaded agents -----------------------------------------------------------
+// Offload ends an agent's Claude process to free its memory and keeps its row
+// where it was, greyed ("offloaded"); Resume brings the same session back, in
+// the same terminal when its shell is still there (`cards offload`/`resume` on
+// its machine, which agents can call too). Offloaded rows count as no agent.
+
+const splitAddress = (address) => {
+  const at = address.indexOf("/");
+  return at >= 0 ? { machine: address.slice(0, at), terminal: address.slice(at + 1) } : { machine: undefined, terminal: address };
+};
+const ghostAddress = (machine, rec) => (machine === "local" ? rec.terminal : `${machine}/${rec.terminal}`);
+// A row's identity: its address, unless that address now belongs to another
+// terminal (another agent in its shell, an id reused after a core restart).
+const ghostRowAddress = (machine, rec) => (rec.address_taken ? `${ghostAddress(machine, rec)}#${rec.born}` : ghostAddress(machine, rec));
+const ghostId = (row) => `${row.machine}:${row.rec.key}`;
+
+// The offloaded agents as rows of the list: an agent-like record built from where
+// it was (its space and tab labels), so it sorts into the same place.
+function ghostAgents(offloaded, live) {
+  const out = [];
+  for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (offloaded ?? {}))) {
+    for (const rec of list ?? []) {
+      const address = ghostRowAddress(machine, rec);
+      if (!rec.address_taken && live.has(address)) continue; // running again
+      const on = (raw) => (raw ? (machine === "local" ? raw : `${machine}/${raw}`) : null);
+      const o = rec.offload ?? {};
+      out.push({
+        address, pane: null, space: on(rec.labels?.["herdr.space"]), space_name: o.space_name ?? "",
+        tab: on(rec.labels?.["herdr.tab"]), tab_index: o.tab_index ?? 1e6, tab_name: o.tab_name ?? "",
+        status: "offloaded", since: null, app: rec.app ?? "claude-code", program: { name: "claude" },
+        title: o.title ?? rec.title ?? "", pane_name: null, seq: 0, pinned: false, focused: false,
+        offloaded: { machine, rec },
+      });
+    }
+  }
+  return out;
+}
+
+// The closed agents as rows of the list, where they were: like an offloaded
+// row, greyed, in its project and space (shown when the header's "show closed"
+// is on). A row's id is its old address while nothing else has it, so a
+// dragged order keeps its slot; else address#born.
+function closedAgents(crows, taken) {
+  const out = [];
+  // Newest first: when ids were reused, the agent that closed last keeps its
+  // plain address (its marks and its place in a dragged order).
+  const when = (row) => Date.parse(row.rec.closed_at ?? "") || row.rec.born || 0;
+  for (const row of [...crows].sort((x, y) => when(y) - when(x))) {
+    const rec = row.rec;
+    const on = (raw) => (raw ? (row.machine === "local" ? raw : `${row.machine}/${raw}`) : null);
+    let address = ghostAddress(row.machine, rec);
+    if (taken.has(address)) address = `${address}#${rec.born ?? rec.key}`;
+    if (taken.has(address)) continue; // the same record twice: should not happen
+    taken.add(address);
+    out.push({
+      address, pane: null, space: row.spaceAlive ? on(rec.labels?.["herdr.space"]) : null, space_name: row.spaceName ?? "",
+      tab: on(rec.labels?.["herdr.tab"]), tab_index: 1e6, tab_name: rec.tab_name ?? "",
+      status: "closed", since: null, app: rec.app ?? "claude-code", program: { name: rec.app === "claude-code" ? "claude" : rec.app ?? "" },
+      title: rec.title ?? "", pane_name: null, seq: 0, pinned: false, focused: false,
+      closed: row,
+    });
+  }
+  return out;
+}
+
+// A dragged order, saved: the entries it could not see (closed rows while
+// show closed is off, agents in hidden spaces) stay after the entry they
+// followed. address#born ids are never saved: they are only a closed row's
+// stand-in and come back by space order.
+function keepUnseen(old, order) {
+  const out = order.filter((k) => !k.includes("#"));
+  const seen = new Set(order);
+  let after = -1;
+  for (const k of old) {
+    if (seen.has(k)) after = out.indexOf(k);
+    else if (!k.includes("#")) out.splice(++after, 0, k);
+  }
+  return out;
+}
+
+// filter:begin (run in node by tests/test_cards.py)
+// Whether a row shows under [filter]. A closed agent shows only in All (when
+// the header's show closed is on): never in Marked, Needs you or Working,
+// whatever its marks. An offloaded one shows in All, and in Marked when marked.
+function inFilter(r, filter) {
+  if (r.closed) return filter === "all";
+  if (r.offloaded && filter !== "all" && !(filter === "marked" && r.marked)) return false;
+  if (filter === "needs-you" && !r.needs && !r.held) return false;
+  if (filter === "working" && r.a.status !== "working") return false;
+  if (filter === "marked" && !r.marked) return false;
+  return true;
+}
+// filter:end
+
+function busyOffload(address, on) {
+  const now = new Set(/** @type {string[]} */ (shared("sheprd.offloading") ?? []));
+  if (on) now.add(address);
+  else now.delete(address);
+  setShared("sheprd.offloading", [...now]);
+}
+
+// Asks first when the agent is working or waiting on you (or runs jobs an end
+// would stop); otherwise offloads at once.
+function requestOffload(address) {
+  const a = agents().find((x) => x.address === address);
+  if (!a) return;
+  if (a.status === "working" || a.status === "blocked") {
+    return openConfirmOffload(address, a.status === "working" ? "is working: offloading stops its current turn." : "is waiting on you.");
+  }
+  offloadAgent(address, false);
+}
+
+const openConfirmOffload = (address, reason) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 400, height: 190, props: { offload: { address, reason } } });
+
+function offloadAgent(address, force) {
+  const offloading = /** @type {string[]} */ (shared("sheprd.offloading") ?? []);
+  if (offloading.includes(address)) return;
+  const a = agents().find((x) => x.address === address);
+  const space = a ? spaces().find((s) => s.id === a.space) : null;
+  const v = view();
+  const project = space ? projectOf(space, v.projects) : null;
+  const { machine, terminal } = splitAddress(address);
+  const args = ["offload", terminal];
+  if (force) args.push("--force");
+  if (a?.tab_name && !/^\d+$/.test(a.tab_name)) args.push("--tab-name", a.tab_name);
+  if (space?.name) args.push("--space-name", space.name);
+  if (project) args.push("--project", project.name);
+  if (Number.isInteger(a?.tab_index)) args.push("--tab-index", String(a.tab_index));
+  const order = project?.order?.indexOf(address) ?? -1;
+  if (order >= 0) args.push("--order", String(order));
+  busyOffload(address, true);
+  runCards(args, machine, 120000).then((r) => {
+    busyOffload(address, false);
+    if (r && (r.code === 2 || r.code === 3)) return openConfirmOffload(address, `${firstLine(r)}.`.replace(/; offload it anyway with --force\.$/, "."));
+    if (!r || r.code !== 0) return notify({ title: "Not offloaded", body: firstLine(r), level: "warning" });
+    setShared("sheprd.closed.refresh", Date.now());
+  }, () => busyOffload(address, false));
+}
+
+// Resume: the same session in its own terminal when it is still there, else a
+// new tab in its space, with its tab name, project and place in the list.
+function resumeOffloaded(row) {
+  const id = ghostId(row);
+  const address = ghostRowAddress(row.machine, row.rec);
+  if (/** @type {string[]} */ ((shared("sheprd.offloading") ?? [])).includes(address)) return;
+  busyOffload(address, true);
+  runCards(["resume", row.rec.key], machineOf(row.machine), 120000).then((r) => {
+    busyOffload(address, false);
+    if (!r || r.code !== 0) return notify({ title: "Not resumed", body: firstLine(r), level: "warning" });
+    let out = {};
+    try {
+      out = JSON.parse(r.stdout);
+    } catch {
+      // resumed; nothing more to place
+    }
+    const all = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
+    all[row.machine] = (all[row.machine] ?? []).filter((x) => x.key !== row.rec.key);
+    setShared("sheprd.offloaded", all);
+    if (out.resumed && !out.in_place) {
+      // A new terminal: it takes the old one's place in its project's order, its tab name and project.
+      const fresh = row.machine === "local" ? out.resumed : `${row.machine}/${out.resumed}`;
+      saveView({ projects: view().projects.map((x) => (x.order?.includes(address) ? { ...x, order: x.order.map((k) => (k === address ? fresh : k)) } : x)) });
+      const back = /** @type {any[]} */ (shared("sheprd.back") ?? []);
+      setShared("sheprd.back", [...back, { address: fresh, tab: row.rec.offload?.tab_name ?? null, project: row.rec.offload?.project ?? null, at: Date.now() }]);
+    }
+    setShared("sheprd.closed.refresh", Date.now());
+  }, () => busyOffload(address, false));
+  return id;
+}
+
+function forgetOffloaded(row) {
+  runCards(["forget", row.rec.key], machineOf(row.machine)).then((r) => {
+    if (r?.code !== 0) return notify({ title: "Could not delete it", body: firstLine(r), level: "error" });
+    const all = { .../** @type {object} */ (shared("sheprd.offloaded") ?? {}) };
+    all[row.machine] = (all[row.machine] ?? []).filter((x) => x.key !== row.rec.key);
+    setShared("sheprd.offloaded", all);
+  }, () => {});
+}
+
+const openOffloaded = (row) => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 640, height: 560, props: { offloaded: { machine: row.machine, rec: row.rec } } });
+
 function resumeCommand(rec) {
   const q = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
   return `${rec.cwd ? `cd ${q(rec.cwd)} && ` : ""}claude --resume ${rec.session}`;
@@ -543,6 +864,8 @@ export default class SheprdSidebar extends View {
     if (p.newProject) return this.initPrompt(cx);
     if (p.newIn) return this.initNew(cx);
     if (p.preview) return this.initPreview(cx);
+    if (p.offloaded) return this.initOffloaded(cx);
+    if (p.offload) return this.initConfirmOffload(cx);
     if (p.menu) return;
     this.folded = new Set();
     this.showHidden = localStorage.getItem("showHidden") === "1";
@@ -573,7 +896,14 @@ export default class SheprdSidebar extends View {
       exec("hostname", []).then((r) => r.code === 0 && setShared("sheprd.hostname", r.stdout.trim()), () => {});
     }
     cx.timer.every(CARDS_EVERY_MS, (cx) => this.loadCards(cx));
-    this.showClosed = localStorage.getItem("showClosed") === "1";
+    // A render that left rows out draws again, at most REDRAW_TRIES times,
+    // REDRAW_GAP_MS apart (redrawDue).
+    cx.timer.every(1000, (cx) => {
+      const now = Date.now();
+      if (!redrawDue(this.redraw, now)) return;
+      this.redraw = { ...this.redraw, tries: this.redraw.tries + 1, at: now };
+      cx.notify();
+    });
     this.loadClosed(cx);
     cx.timer.every(CLOSED_EVERY_MS, (cx) => this.loadClosed(cx));
     // What each machine can start, for the New tab or space dialog.
@@ -630,6 +960,7 @@ export default class SheprdSidebar extends View {
   // load at a time, machines asked in parallel; a machine that fails this time
   // keeps its last cards.
   loadCards(cx) {
+    this.hcNames = hcNames();
     if (this.loading) return;
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -650,7 +981,9 @@ export default class SheprdSidebar extends View {
     this.closedAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        setShared("sheprd.closed", await fetchClosed(machines()));
+        const got = await fetchClosed(machines());
+        setShared("sheprd.closed", got.closed);
+        setShared("sheprd.offloaded", got.offloaded);
       } finally {
         this.loadingClosed = false;
       }
@@ -669,72 +1002,61 @@ export default class SheprdSidebar extends View {
       if (!a) return now - b.at < 60000;
       if (b.tab && /^\d+$/.test(a.tab_name ?? "")) run("tab.rename", { id: a.tab, name: b.tab });
       const space = spaceById.get(a.space);
-      if (b.project && space && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
+      // Only a space no project holds by ref (a new one): one that is still
+      // there keeps where it was put since, not where it was at close time.
+      const placedByRef = space && projects.some((x) => (x.members ?? []).some((k) => isRef(k, space)));
+      if (b.project && space && !placedByRef && projectOf(space, projects)?.name !== b.project) moveSpace(space, b.project);
       return false;
     });
     if (left.length !== back.length) setShared("sheprd.back", left);
   }
 
-  closedSection(t, crows) {
-    const open = this.showClosed;
-    const busy = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {});
-    const head = h_flex().id("pj-closed").px(8).pt(8).h(30).flex_none().gap(6).items_center()
-      .text_size(11).font_medium().text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-      .tooltip("Agents whose terminal is gone, kept until you delete them here. Click one to read how it ended; ↺ resumes the same session.")
-      .on_click((_e, cx) => {
-        this.showClosed = !open;
-        localStorage.setItem("showClosed", this.showClosed ? "1" : "0");
-        cx.notify();
-      })
-      .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
-      .child(div().child("Closed"))
-      .child(div().child(String(crows.length)));
-    if (!open) return [head];
-    const now = Date.now();
-    // Like a live agent's row: a hollow dot for the status, the name, its space
-    // under it, and in the age's place a bring-back button.
-    const line = (row) => {
-      const rec = row.rec;
-      const id = closedId(row);
-      const sub = [row.spaceName, closedWhen(rec, now), row.machine !== "local" ? machineTag(row.machine) : null].filter(Boolean).join(" · ");
-      return h_flex().id(`cl-${id}`).px(8).py(4).flex_none().rounded(8).items_start().gap(8)
-        .cursor_pointer().hover((s) => s.bg(t.hover))
-        .tooltip(`${rec.cwd ?? ""}\nClick: the end of its conversation`)
-        .when(Boolean(busy[id]), (el) => el.opacity(0.45))
-        .on_click(() => openPreview(row))
-        .on_mouse_down("right", (_e, cx) => {
+  // A closed agent in its place, like an offloaded one: greyed, a hollow dot,
+  // "closed" and when in the age's place, ↺ to bring it back. Click: how its
+  // conversation ended, and Bring back; right-click: the menu.
+  closedRow(t, r, detailed, busyAll, now) {
+    const row = r.a.closed;
+    const rec = row.rec;
+    const id = closedId(row);
+    const busy = busyAll[id];
+    const machine = row.machine !== "local" ? machineTag(row.machine) : "";
+    const space = row.spaceName || rec.tab_name || rec.cwd || "";
+    const label = closedName(rec);
+    const when = closedWhen(rec, now);
+    const marker = div().flex_none().text_size(10.5).text_color(t.dim).child(busy ?? (rec.superseded ? "replaced" : "closed"));
+    const back = rec.superseded ? null
+      : div().id(`cb-${id}`).flex_none().w(22).h(20).rounded(5).flex().items_center().justify_center().text_size(13)
+        .text_color(busy ? t.dim : t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
+        .tooltip(busy ?? (row.spaceAlive ? "Bring back, into its space" : "Bring back, into a new space in its project"))
+        .on_click((_e, cx) => {
           cx.stop_propagation();
-          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 220, height: (row.rec.superseded ? 2 : row.rec.resumable ? 4 : 3) * 28 + 10, props: { menu: { closed: row } } });
+          bringBack(row);
         })
-        .child(div().pt(5).flex_none().child(div().size(8).rounded(4).border_1().border_color(t.dim)))
-        .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().truncate().text_color(t.muted).child(closedName(rec)))
-          .child(div().truncate().text_size(11).text_color(t.dim).child(sub)))
-        .child(rec.superseded
-          ? div().flex_none().text_size(11).text_color(t.dim).child("replaced")
-          : div().id(`cb-${id}`).flex_none().w(22).h(20).rounded(5).flex().items_center().justify_center().text_size(13)
-            .text_color(busy[id] ? t.dim : t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
-            .tooltip(busy[id] ?? (row.spaceAlive ? "Bring back, into its space" : "Bring back, into a new space in its project"))
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
-              bringBack(row);
-            })
-            .child(busy[id] ? "…" : "↺"));
-    };
-    // Grouped like the live list: projects in their saved order, Other last.
-    const v = view();
-    const order = [...v.projects.filter((x) => x.pinned), ...v.projects.filter((x) => !x.pinned)].map((x) => x.name);
-    const groups = new Map([...order, null].map((name) => [name, []]));
-    for (const row of crows) (groups.get(row.project) ?? groups.get(null)).push(row);
-    const out = [head];
-    for (const [name, rows] of groups) {
-      if (!rows.length) continue;
-      out.push(h_flex().id(`clp-${name ?? "other"}`).px(8).pt(6).h(24).flex_none().gap(6).items_center().text_size(11).text_color(t.dim)
-        .child(div().truncate().child(name ?? "Other"))
-        .child(div().child(String(rows.length))));
-      out.push(...rows.map(line));
+        .child(busy ? "…" : "↺");
+    const dot = div().size(7).mx(3).flex_none().rounded(4).border(1).border_color(t.dim);
+    const base = h_flex().id(`cg-${id}`).px(8).flex_none().rounded(8).items_center().gap(8)
+      .opacity(busy ? 0.35 : 0.5).cursor_pointer().hover((s) => s.bg(t.hover).opacity(0.9))
+      .tooltip(`${label} — closed${when ? ` ${when}` : ""}: its terminal is gone.\n${rec.cwd ?? ""}\nClick: how it ended, and Bring back.`)
+      .on_click(() => openPreview(row))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 220, height: (rec.superseded ? 2 : rec.resumable ? 4 : 3) * 28 + 10, props: { menu: { closed: row } } });
+      });
+    if (!detailed) {
+      return base.h(28).child(dot)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+        .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
+        .child(marker)
+        .when(Boolean(back), (el) => el.child(back));
     }
-    return out;
+    return base.py(4).items_start()
+      .child(div().pt(3).flex_none().child(dot))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+          .child(marker))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child([space, when, machine].filter(Boolean).join(" · "))))
+      .when(Boolean(back), (el) => el.child(back));
   }
 
   // The preview dialog: how a closed agent's conversation ended, read from its
@@ -742,6 +1064,8 @@ export default class SheprdSidebar extends View {
   initPreview(cx) {
     const row = props().preview;
     this.preview = { loading: true, messages: [], error: null };
+    this.handle = cx.focus_handle();
+    this.handle.focus();
     cx.spawn(async (cx) => {
       const r = await runCards(["preview", row.rec.key, "--messages", "10"], machineOf(row.machine), 20000);
       try {
@@ -771,16 +1095,178 @@ export default class SheprdSidebar extends View {
     const button = (id, label, action, primary) => div().id(id).px(12).h(30).flex().items_center().rounded(7).cursor_pointer()
       .bg(primary ? t.solid : t.raised).when(primary, (el) => el.text_color(t.solid_foreground))
       .on_click(() => { closeOverlay(p.overlay); action(); }).child(label);
+    const close = () => closeOverlay(p.overlay);
+    const back = () => { close(); bringBack(row); };
+    const where = row.spaceAlive ? "in a new tab of its space" : "in a new space in its project";
     return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.8)
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "enter" && !rec.superseded) back();
+        if (e.key === "escape") close();
+      })
       .child(v_flex().gap(2).flex_none()
         .child(div().text_size(14).font_semibold().truncate().child(closedName(rec)))
         .child(div().text_size(11.5).text_color(t.dim).truncate().child(meta)))
       .child(v_flex().id("pv-body").flex_1().min_h(0).overflow_y_scrollbar().child(TextView.markdown(`pv-${closedId(row)}`, body).selectable(true)))
+      // The big one, as on an offloaded agent: the same session, back in its place.
+      .when(!rec.superseded, (el) => el.child(div().id("pv-back").h(44).flex_none().rounded(9).flex().items_center().justify_center().gap(8).cursor_pointer()
+        .bg(t.solid).text_color(t.solid_foreground).text_size(14).font_semibold()
+        .tooltip(`The same session, ${where} (Enter)`)
+        .on_click(back)
+        .child(div().child("Bring back"))
+        .child(div().text_size(11).font_normal().opacity(0.8).child(where))))
       .child(h_flex().gap(8).flex_none().items_center()
-        .child(button("pv-forget", "Delete from this list", () => forgetClosed(row)))
+        .child(button("pv-forget", "Delete it", () => forgetClosed(row)))
         .child(div().flex_1())
-        .child(button("pv-close", "Close", () => {}))
-        .when(!rec.superseded, (el) => el.child(button("pv-back", "Bring back", () => bringBack(row), true))));
+        .child(button("pv-close", "Close", () => {})));
+  }
+
+  // ---- offloaded agents -----------------------------------------------------
+
+  // Requests from the leader keys (ctrl+space O offload, Y resume), which run in
+  // another mod: taken once, by the list.
+  takeRequests() {
+    const req = /** @type {any} */ (shared("sheprd.request"));
+    if (!req || req.at <= (this.requestAt ?? 0)) return;
+    this.requestAt = req.at;
+    setShared("sheprd.request", null);
+    if (req.offload) return requestOffload(req.offload);
+    if (req.resume) {
+      for (const [machine, list] of Object.entries(/** @type {Record<string, any[]>} */ (shared("sheprd.offloaded") ?? {}))) {
+        const rec = (list ?? []).find((x) => !x.address_taken && ghostAddress(machine, x) === req.resume);
+        if (rec) return resumeOffloaded({ machine, rec });
+      }
+    }
+  }
+
+  // Greyed, where it was: the name, its space under it, "offloaded" in the
+  // age's place. Click: what it last said, and Resume; right-click: the menu.
+  ghostRow(t, r, busy, detailed) {
+    const a = r.a;
+    const ghost = { machine: a.offloaded.machine, rec: a.offloaded.rec };
+    const machine = a.address.includes("/") ? machineTag(a.address.split("/")[0]) : "";
+    const space = a.space_name || a.tab_name || r.space?.name || a.address;
+    const label = r.name || r.summary || a.title || space;
+    const at = Date.parse(ghost.rec.offloaded_at ?? "");
+    const ago = Number.isFinite(at) ? ` ${duration(Date.now() - at)} ago` : "";
+    const marker = div().flex_none().text_size(10.5).text_color(t.dim).child(busy ? "…" : "offloaded");
+    const dot = div().size(7).mx(3).flex_none().rounded(4).border(1).border_color(t.dim);
+    const base = h_flex().id(`og-${a.address}`).px(8).flex_none().rounded(8).items_center().gap(8)
+      .opacity(busy ? 0.35 : 0.6).cursor_pointer().hover((s) => s.bg(t.hover).opacity(0.9))
+      .when(r.highlighted, (el) => el.border_l_2().border_color(HIGHLIGHT))
+      .tooltip(`${label} — offloaded${ago}: its process ended to free memory.\nClick: what it last said, and Resume.`)
+      .on_click(() => openOffloaded(ghost))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 240, height: 4 * 28 + 10, props: { menu: { offloaded: ghost, address: a.address } } });
+      });
+    if (!detailed) {
+      return base.h(28).child(dot)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+        .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
+        .child(marker);
+    }
+    return base.py(4).items_start()
+      .child(div().pt(3).flex_none().child(dot))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+          .child(marker))
+        .child(h_flex().gap(4).min_w(0).text_size(11).text_color(t.dim)
+          .when(Boolean(r.ticket), (el) => el.child(div().flex_none().child(r.ticket.id)).child(div().flex_none().child("·")))
+          .child(div().flex_1().min_w(0).truncate().child(machine ? `${space} · ${machine}` : space))));
+  }
+
+  // The dialog of an offloaded agent: what it last said (saved when it was
+  // offloaded), its last screen lines, and Resume (Enter).
+  initOffloaded(cx) {
+    const { machine, rec } = props().offloaded;
+    this.saved = { loading: true, messages: [], screen: null, error: null };
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      const r = await runCards(["preview", rec.key, "--messages", "12"], machineOf(machine), 20000);
+      try {
+        if (r?.code !== 0) throw new Error(firstLine(r) || "could not read it");
+        const got = JSON.parse(r.stdout);
+        this.saved = { loading: false, messages: got.messages ?? [], screen: got.screen ?? null, error: null };
+      } catch (err) {
+        this.saved = { loading: false, messages: [], screen: null, error: String(err?.message ?? err) };
+      }
+      cx.notify();
+    });
+  }
+
+  offloadedView(t) {
+    const p = props();
+    const ghost = p.offloaded;
+    const rec = ghost.rec;
+    const sv = this.saved ?? { loading: true, messages: [] };
+    const o = rec.offload ?? {};
+    const at = Date.parse(rec.offloaded_at ?? "");
+    const meta = [o.project ?? null, o.space_name || null, o.tab_name || null, Number.isFinite(at) ? `offloaded ${duration(Date.now() - at)} ago` : "offloaded",
+      ghost.machine !== "local" ? machineTag(ghost.machine) : null].filter(Boolean).join(" · ");
+    const fence = (text) => "```\n" + String(text).replace(/```/g, "ˋˋˋ") + "\n```";
+    const body = sv.loading ? "_Reading what it saved…_"
+      : sv.error ? `_${sv.error}_`
+      : [sv.messages.length ? sv.messages.map((m) => `**${m.role === "you" ? "You" : "Claude"}**\n\n${m.text}`).join("\n\n---\n\n") : "_No messages saved._",
+        sv.screen ? `**Its last screen lines**\n\n${fence(sv.screen)}` : ""].filter(Boolean).join("\n\n---\n\n");
+    const close = () => closeOverlay(p.overlay);
+    const resume = () => { close(); resumeOffloaded(ghost); };
+    const where = rec.in_place_alive ? "in its own terminal and tab" : "in a new tab of its space";
+    const button = (id, label, action) => div().id(id).px(12).h(30).flex().items_center().rounded(7).cursor_pointer()
+      .bg(t.raised).hover((s) => s.bg(t.hover)).on_click(() => { close(); action(); }).child(label);
+    return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.8)
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "enter") resume();
+        if (e.key === "escape") close();
+      })
+      .child(v_flex().gap(2).flex_none()
+        .child(div().text_size(14).font_semibold().truncate().child(rec.name || o.title || rec.title || rec.terminal))
+        .child(div().text_size(11.5).text_color(t.dim).truncate().child(meta)))
+      .child(v_flex().id("og-body").flex_1().min_h(0).overflow_y_scrollbar().child(TextView.markdown(`og-${ghostId(ghost)}`, body).selectable(true)))
+      // The big one: the same session, back where it was.
+      .child(div().id("og-resume").h(44).flex_none().rounded(9).flex().items_center().justify_center().gap(8).cursor_pointer()
+        .bg(t.solid).text_color(t.solid_foreground).text_size(14).font_semibold()
+        .tooltip(`The same Claude session, ${where} (Enter)`)
+        .on_click(resume)
+        .child(div().child("Resume"))
+        .child(div().text_size(11).font_normal().opacity(0.8).child(where)))
+      .child(h_flex().gap(8).flex_none().items_center()
+        .child(button("og-forget", "Delete it", () => forgetOffloaded(ghost)))
+        .child(div().flex_1())
+        .child(button("og-close", "Close", () => {})));
+  }
+
+  // Offload asks first when the agent works, waits on you or runs jobs.
+  initConfirmOffload(cx) {
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  confirmOffloadView(t) {
+    const p = props();
+    const { address, reason } = p.offload;
+    const a = agents().find((x) => x.address === address);
+    const name = (this.hcNames ?? hcNames()).get(address) || a?.title || a?.space_name || address;
+    const close = () => closeOverlay(p.overlay);
+    const go = () => { close(); offloadAgent(address, true); };
+    const button = (id, label, action, primary) => div().id(id).px(14).h(32).flex().items_center().rounded(7).cursor_pointer()
+      .bg(primary ? t.solid : t.raised).when(primary, (el) => el.text_color(t.solid_foreground)).on_click(action).child(label);
+    return v_flex().size_full().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "enter") go();
+        if (e.key === "escape") close();
+      })
+      .child(div().text_size(14).font_semibold().truncate().child(`Offload ${name}?`))
+      .child(div().text_color(t.muted).child(`It ${reason} Its row stays where it is; Resume brings the same session back.`))
+      .child(div().flex_1())
+      .child(h_flex().gap(8).flex_none().items_center()
+        .child(div().flex_1())
+        .child(button("ofc-cancel", "Cancel", close))
+        .child(button("ofc-go", "Offload anyway", go, true)));
   }
 
   // sheprd-doc: an agent recorded a document to show (`cards doc`). Each new one
@@ -883,8 +1369,8 @@ export default class SheprdSidebar extends View {
     if (!name) return;
     const space = spaces().find((s) => s.id === p.newProject.space);
     if (!space) return;
-    const projects = view().projects.map((x) => ({ ...x, members: untie(x.members ?? [], space) }));
-    projects.push({ name, members: [spaceRef(space)], match: [] });
+    const projects = placed(view().projects, space, null, agentKeysIn(space), liveIds());
+    projects.push({ name, members: [spaceRef(space)], match: [], agents: agentKeysIn(space) });
     saveView({ projects });
   }
 
@@ -1018,6 +1504,14 @@ export default class SheprdSidebar extends View {
         .when(at >= 0 && at < peers.length - 1, (el) => el.child(item("m-down", "Move down", () => moveProject(name, peers[at + 1], true))))
         .when(at >= 0 && at < peers.length - 2, (el) => el.child(item("m-bottom", "Move to bottom", () => moveProject(name, peers[peers.length - 1], true))));
     }
+    if (p.menu.offloaded) {
+      const ghost = p.menu.offloaded;
+      return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+        .child(item("m-resume", "Resume", () => resumeOffloaded(ghost)))
+        .child(item("m-read", "What it last said…", () => openOffloaded(ghost)))
+        .child(item("m-cmd", "Copy resume command", () => copyText(resumeCommand(ghost.rec), "the resume command")))
+        .child(item("m-forget", "Delete it", () => forgetOffloaded(ghost), true));
+    }
     if (p.menu.closed) {
       const row = p.menu.closed;
       // Superseded: its name runs a newer session now; resuming this one would act on old state.
@@ -1025,7 +1519,7 @@ export default class SheprdSidebar extends View {
         .child(item("m-preview", "Read how it ended", () => openPreview(row)))
         .when(!row.rec.superseded, (el) => el.child(item("m-back", "Bring back", () => bringBack(row))))
         .when(!row.rec.superseded && Boolean(row.rec.resumable), (el) => el.child(item("m-cmd", "Copy resume command", () => copyText(resumeCommand(row.rec), "the resume command"))))
-        .child(item("m-forget", "Delete from this list", () => forgetClosed(row), true));
+        .child(item("m-forget", "Delete it", () => forgetClosed(row), true));
     }
     if (unhideOnly) {
       return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
@@ -1045,6 +1539,7 @@ export default class SheprdSidebar extends View {
       .child(isHidden
         ? item("m-unhide", "Unhide this space", unhide)
         : item("m-hide", "Hide this space", () => space && saveView({ hidden: [...view().hidden, spaceRef(space)] }), true))
+      .when(agents().find((x) => x.address === address)?.app === "claude-code", (el) => el.child(item("m-offload", "Offload: end it, keep its row (ctrl+space O)", () => requestOffload(address))))
       .child(item("m-close", "Close, keep for later", () => {
         const a = agents().find((x) => x.address === address);
         closeAgent(address, space, a?.tab_name, space ? projectOf(space, projects)?.name ?? null : null);
@@ -1065,7 +1560,7 @@ export default class SheprdSidebar extends View {
   // them below, indented. Open teams are remembered on this computer.
   teamRows(t, g, row) {
     const chiefs = g.other ? [] : g.rows.filter((r) => r.highlighted);
-    if (!chiefs.length || chiefs.length === g.rows.length) return g.rows.map(row);
+    if (!chiefs.length || chiefs.length === g.rows.length) return g.rows.map(row).filter(Boolean);
     if (!this.teamOpen) {
       try {
         this.teamOpen = new Set(JSON.parse(localStorage.getItem("teams.open") ?? "[]"));
@@ -1077,6 +1572,11 @@ export default class SheprdSidebar extends View {
     const team = g.rows.filter((r) => !r.highlighted);
     const open = this.teamOpen.has(name);
     const needs = team.filter((r) => r.needs).length;
+    const live = team.filter((r) => !r.offloaded && !r.closed).length;
+    const off = team.filter((r) => r.offloaded).length;
+    const gone = team.filter((r) => r.closed).length;
+    // "3 agents · 1 offloaded · 2 closed": the counts that are there.
+    const what = [live || !(off + gone) ? `${live} agent${live === 1 ? "" : "s"}` : null, off ? `${off} offloaded` : null, gone ? `${gone} closed` : null].filter(Boolean).join(" · ");
     const top = team.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
     const line = h_flex().id(`tm-${name}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
       .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1091,11 +1591,15 @@ export default class SheprdSidebar extends View {
         cx.notify();
       })
       .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10).flex_none())
-      .child(div().flex_none().child(`${team.length} agent${team.length === 1 ? "" : "s"}`))
+      .child(div().flex_none().child(what))
       .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
       .child(div().flex_1())
       .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0)));
-    return [...chiefs.map(row), line, ...(open ? team.map((r) => v_flex().w_full().flex_none().pl(12).child(row(r))) : [])];
+    const teamRow = (r) => {
+      const el = row(r);
+      return el && v_flex().w_full().flex_none().pl(12).child(el);
+    };
+    return [...chiefs.map(row), line, ...(open ? team.map(teamRow) : [])].filter(Boolean);
   }
 
   // ---- dragging a project or an agent -------------------------------------
@@ -1147,7 +1651,7 @@ export default class SheprdSidebar extends View {
   // 1 below it, 0 not a reorder (another project, itself, Other, Needs you).
   reorderLine(address, d = this.drag?.moved ? this.drag : null) {
     if (!d || d.space === undefined || !address || d.overRow !== address || address === d.address) return 0;
-    if (d.from === null || d.over !== d.from || !this.agentOrder) return 0;
+    if (d.from === null || d.over !== d.from || !this.agentOrderOf?.()) return 0;
     const shown = this.shownAgents?.get(d.from) ?? [];
     const to = shown.indexOf(address), from = shown.indexOf(d.address);
     if (to < 0) return 0;
@@ -1157,13 +1661,14 @@ export default class SheprdSidebar extends View {
   // Saves the project's agent order with the dragged agent next to the row it
   // was dropped on.
   reorderAgent(d) {
-    const all = this.agentOrder?.get(d.from) ?? [];
+    const all = this.agentOrderOf?.()?.get(d.from) ?? [];
     const below = this.reorderLine(d.overRow, d) > 0;
     const rest = all.filter((k) => k !== d.address);
     const at = rest.indexOf(d.overRow);
     if (at < 0) return;
     rest.splice(below ? at + 1 : at, 0, d.address);
-    saveView({ projects: view().projects.map((x) => (x.name === d.from ? { ...x, order: rest } : x)) });
+    const old = view().projects.find((x) => x.name === d.from)?.order ?? [];
+    saveView({ projects: view().projects.map((x) => (x.name === d.from ? { ...x, order: keepUnseen(old, rest) } : x)) });
   }
 
   // ---- the list -----------------------------------------------------------
@@ -1276,7 +1781,7 @@ export default class SheprdSidebar extends View {
     const added = spaces().find((s) => !joining.before.includes(s.id) && (s.machine ?? null) === joining.machine);
     if (!added && now - joining.at < 30000) return;
     setShared("sheprd.joining", null);
-    if (added) saveView({ projects: view().projects.map((x) => ({ ...x, members: x.name === joining.project ? [...untie(x.members ?? [], added), spaceRef(added)] : untie(x.members ?? [], added) })) });
+    if (added) moveSpace(added, joining.project);
   }
 
   render(cx) {
@@ -1285,10 +1790,28 @@ export default class SheprdSidebar extends View {
     if (p.newProject) return this.promptView(t);
     if (p.newIn) return this.newView(t);
     if (p.preview) return this.previewView(t);
+    if (p.offloaded) return this.offloadedView(t);
+    if (p.offload) return this.confirmOffloadView(t);
     if (p.menu) return this.menuView(t);
 
     const now = Date.now();
+    // The host interrupts a render at ~50 ms of wall time and then keeps the
+    // last good one, frozen, until a render finishes. Past ROW_BUDGET_MS rows
+    // are left out (and counted) so this one always finishes.
+    let skipped = 0;
+    const budget = (item, build) => {
+      if (Date.now() - now > ROW_BUDGET_MS) {
+        skipped++;
+        return null;
+      }
+      return build(item);
+    };
+    const left = () => {
+      this.redraw = afterRender(this.redraw, skipped, now); // read by the 1 s timer
+      return skipped;
+    };
     this.join(now);
+    this.takeRequests();
     const v = view();
     const all = agents();
     const fresh = this.track(all, now);
@@ -1296,7 +1819,7 @@ export default class SheprdSidebar extends View {
     if (v.filter === "marked" && fresh.length) {
       saveMarks((x) => ({ ...x, marked: [...x.marked, ...fresh.filter((a) => !x.marked.includes(a))] }));
     }
-    const m = marks();
+    const m = v.filter === "marked" && fresh.length ? marks() : marks(v); // just saved: read it back
     const allSpaces = spaces();
     const spaceById = new Map(allSpaces.map((s) => [s.id, s]));
     // A space's project, worked out once per render: rows, groupings and the
@@ -1310,14 +1833,20 @@ export default class SheprdSidebar extends View {
     this.attend(all, spaceById);
     this.welcomeBack(all, spaceById, v.projects);
     if ((shared("sheprd.closed.refresh") ?? 0) > (this.closedAt ?? 0)) this.loadClosed(cx);
-    const crows = closedRows(v.projects, allSpaces);
-    const closing = new Set(/** @type {string[]} */ (shared("sheprd.closing") ?? []));
+    // Closed agents sit in their place when the header's "show closed" is on
+    // (the view's show_closed; missing means off).
+    const closed = /** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {});
+    const crows = v.show_closed === true ? closedRowsCached(v.projects, allSpaces, closed) : [];
+    const closedBusyNow = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {});
+    const closing = new Set([.../** @type {string[]} */ (shared("sheprd.closing") ?? []), .../** @type {string[]} */ (shared("sheprd.offloading") ?? [])]);
     const cards = cardsByAddress();
     const dismissed = new Set(m.dismissed);
 
     // Each terminal's hc name (`hc name`, `hc run --name`), by address: the
-    // agent's fixed name in the list, when it has one.
-    const hcName = new Map(terminals().filter((x) => x.name).map((x) => [x.address, x.name]));
+    // agent's fixed name in the list, when it has one. Read with the cards
+    // (every 5 s), not here: terminals() took up to 6 ms of a loaded render.
+    this.hcNames ??= hcNames();
+    const hcName = this.hcNames;
     const everyRow = all
       .map((a) => {
         const space = spaceById.get(a.space);
@@ -1337,6 +1866,20 @@ export default class SheprdSidebar extends View {
       return hiddenBySpace.get(space.id);
     };
     const rows = everyRow.filter((r) => !hiddenSpace(r.space));
+    // Offloaded agents: in their old place, in All (and Marked when marked),
+    // counted nowhere.
+    const liveAddresses = new Set(all.map((a) => a.address));
+    const ghosts = ghostAgents(shared("sheprd.offloaded"), liveAddresses).map((a) => {
+      const space = spaceById.get(a.space);
+      const c = cards.info.get(a.address);
+      return { a, space, dot: "offloaded", key: spaceKey(space), questions: 0, needs: false, summary: c?.summary, ticket: c?.ticket ?? null, name: a.offloaded.rec.name, marked: m.marked.includes(a.address), highlighted: m.highlighted.includes(a.address), rank: -1, offloaded: a.offloaded };
+    }).filter((r) => !hiddenSpace(r.space));
+    const taken = new Set([...liveAddresses, ...ghosts.map((r) => r.a.address)]);
+    for (const a of closedAgents(crows, taken)) {
+      const space = a.space ? spaceById.get(a.space) : null;
+      if (hiddenSpace(space)) continue;
+      ghosts.push({ a, space, dot: "closed", key: spaceKey(space), questions: 0, needs: false, summary: null, ticket: null, name: closedName(a.closed.rec), marked: m.marked.includes(a.address), highlighted: false, rank: -1, closed: a.closed });
+    }
 
     const counts = {
       "needs-you": rows.filter((r) => r.needs).length,
@@ -1348,12 +1891,7 @@ export default class SheprdSidebar extends View {
     // next one is opened, so working down the queue never jumps.
     const held = v.filter === "needs-you" ? this.held : null;
     for (const r of rows) r.held = held?.address === r.a.address && !r.needs;
-    const shown = rows.filter((r) => {
-      if (v.filter === "needs-you" && !r.needs && !r.held) return false;
-      if (v.filter === "working" && r.a.status !== "working") return false;
-      if (v.filter === "marked" && !r.marked) return false;
-      return true;
-    });
+    const shown = [...rows, ...ghosts].filter((r) => inFilter(r, v.filter));
 
     // Projects in their saved order, pinned first; Other last.
     const order = [...v.projects.filter((x) => x.pinned), ...v.projects.filter((x) => !x.pinned)];
@@ -1363,7 +1901,8 @@ export default class SheprdSidebar extends View {
     const spaceAt = new Map(allSpaces.map((s, i) => [s.id, i]));
     const tabAt = new Map(allSpaces.flatMap((s) => (s.tabs ?? []).map((x, i) => [x.id, i])));
     const fixed = (x, y) => (spaceAt.get(x.a.space) ?? 1e9) - (spaceAt.get(y.a.space) ?? 1e9)
-      || (tabAt.get(x.a.tab) ?? 1e9) - (tabAt.get(y.a.tab) ?? 1e9)
+      // An offloaded agent whose tab is gone: where its tab was.
+      || (tabAt.get(x.a.tab) ?? x.a.tab_index ?? 1e9) - (tabAt.get(y.a.tab) ?? y.a.tab_index ?? 1e9)
       || x.a.address.localeCompare(y.a.address, undefined, { numeric: true });
     const placed = (r) => (r.held ? held : { rank: r.rank, at: this.changed[r.a.address]?.at ?? 0, seq: r.a.seq });
     const urgent = (x, y) => {
@@ -1379,20 +1918,27 @@ export default class SheprdSidebar extends View {
     const grouped = (source, sort) => {
       const groups = new Map(order.map((x) => [x.name, { project: x, rows: [] }]));
       const other = { project: { name: "Other", collapsed: v.other_collapsed }, rows: [], other: true };
-      for (const r of source) (groups.get(projectFor(r.space)?.name)?.rows ?? other.rows).push(r);
+      for (const r of source) (groups.get(projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project ?? r.closed?.project)?.rows ?? other.rows).push(r);
       const out = [...groups.values(), other].filter((g) => g.rows.length > 0);
       for (const g of out) g.rows.sort(sort === fixed ? ordered(g) : sort);
       return out;
     };
     // The rail has no filter chips, so it shows every agent that isn't hidden.
-    if (narrow()) return this.rail(t, grouped(rows, fixed), m);
+    if (narrow()) {
+      const rail = this.rail(t, grouped(rows, fixed), m);
+      this.redraw = afterRender(this.redraw, 0, now); // the rail draws everything
+      return rail;
+    }
     const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
     this.shownOrder = list.filter((g) => !g.other).map((g) => g.project.name);
     // Every agent of each project in its order, filter or not, for a drop to
     // place the dragged one among all of them. Needs you sorts by urgency, so
     // agents are not reordered there.
-    this.agentOrder = v.filter === "needs-you" ? null
-      : new Map(grouped(rows, fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)]));
+    // Worked out on the first ask (a drag), not on every render.
+    let order_ = null;
+    this.agentOrderOf = v.filter === "needs-you" ? () => null
+      // Offloaded rows too, so saving a dragged order keeps their places.
+      : () => (order_ ??= new Map(grouped([...rows, ...ghosts], fixed).filter((g) => !g.other).map((g) => [g.project.name, g.rows.map((r) => r.a.address)])));
     this.shownAgents = new Map(list.map((g) => [g.other ? null : g.project.name, g.rows.map((r) => r.a.address)]));
 
     const fold = (g) => {
@@ -1429,7 +1975,7 @@ export default class SheprdSidebar extends View {
         })
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))
         .child(div().truncate().text_color(waiting ? t.blocked : t.muted).child(g.project.name))
-        .child(div().text_color(t.dim).child(String(g.rows.length)))
+        .child(div().text_color(t.dim).child(String(g.rows.filter((r) => !r.offloaded && !r.closed).length))) // offloaded and closed rows count nowhere
         .when(g.other ? Boolean(v.other_muted) : Boolean(g.project.muted), (el) => el.child(div().text_color(t.dim).child("muted")))
         .when(Boolean(g.project.note), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${g.project.note}`)))
         .child(div().flex_1())
@@ -1443,6 +1989,8 @@ export default class SheprdSidebar extends View {
     // belongs to the terminal.
     const info = Boolean(shared("sheprd.info")) || Boolean(this.shiftInfo);
     const row = (r) => {
+      if (r.offloaded) return this.ghostRow(t, r, closing.has(r.a.address), detailed);
+      if (r.closed) return this.closedRow(t, r, detailed, closedBusyNow, now);
       const a = r.a;
       const machine = a.address.includes("/") ? machineTag(a.address.split("/")[0]) : "";
       const when = this.changed[a.address]?.at;
@@ -1592,8 +2140,9 @@ export default class SheprdSidebar extends View {
           this.shiftInfo = false;
           cx.notify();
         })
-        .children(list.map((g) => this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, row))])))
+        .children(list.map((g) => this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, (r) => budget(r, row)))])))
         .when(v.hidden.length > 0, (el) => el.children(this.hiddenSection(t, v, everyRow)))
-        .when(crows.length > 0, (el) => el.children(this.closedSection(t, crows))));
+        .when(left() > 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim)
+          .child(`${left()} more not drawn: this update ran long. They come back in a second, or fold a project.`))));
   }
 }

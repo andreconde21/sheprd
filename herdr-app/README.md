@@ -6,7 +6,7 @@ Herdr: it survives Herdr updates.
 
 | Piece | What it does |
 |---|---|
-| `mods/sheprd-sidebar` | Every agent on every machine in one list, grouped by project across machines, filter Needs you / Working / Marked / All, ★ marks, right-click: mark, highlight (a coloured bar; in a project, the other agents fold under its highlighted ones, its chiefs of staff, behind "N agents · M need you"), mark read, move a space to a project, new project, hide. Plays the attention sound when an agent turns blocked or done, and a desktop notification when the app isn't in front; drag a project header onto another project, or right-click it, to reorder; drag an agent onto a project to move its space there, or onto another agent of its project to reorder; right-click also mutes it; right-click an agent > Close, keep for later (it is asked to save its notes, then ended: no memory used) and it waits under **Closed** at the bottom, with every agent whose terminal went away any other way (tab closed, killed, crashed), until you delete it there; Bring back resumes the same Claude session with the same hc name in its old space, or in a new space in its project; hover an agent for its details; agents show their hc name when they have one; hold Shift over the list (or ctrl+space d to switch it on) to show each agent's current card summary and terminal code (t1d) instead (turn Herdr's own sounds off in Settings so you don't hear both). Collapsed (the sidebar button, or under 160 px): a rail of project tags with their most urgent status and a needs-you count, and a dot per agent. |
+| `mods/sheprd-sidebar` | Every agent on every machine in one list, grouped by project across machines, filter Needs you / Working / Marked / All, ★ marks, right-click: mark, highlight (a coloured bar; in a project, the other agents fold under its highlighted ones, its chiefs of staff, behind "N agents · M need you"), mark read, move a space to a project, new project, hide. Plays the attention sound when an agent turns blocked or done, and a desktop notification when the app isn't in front; drag a project header onto another project, or right-click it, to reorder; drag an agent onto a project to move its space there, or onto another agent of its project to reorder; right-click also mutes it; right-click an agent > Close, keep for later (it is asked to save its notes, then ended: no memory used) and it stays in its place in the list, greyed and marked "closed", with every agent whose terminal went away any other way (tab closed, killed, crashed), until you delete it; the header's show-closed button (a box) shows or hides those rows, remembered; Bring back resumes the same Claude session with the same hc name in its old space, or in a new space in its project; hover an agent for its details; agents show their hc name when they have one; hold Shift over the list (or ctrl+space d to switch it on) to show each agent's current card summary and terminal code (t1d) instead (turn Herdr's own sounds off in Settings so you don't hear both). Collapsed (the sidebar button, or under 160 px): a rail of project tags with their most urgent status and a needs-you count, and a dot per agent. |
 | `mods/sheprd-panel` | The focused agent's cards: summary first, then its latest decisions, then open questions with answer buttons (★ = recommended, ✎ = your own text) and Send; its last output folded below. Inbox: every agent's open questions with their context. Click a card id to read the card. |
 | `mods/sheprd-messages` | Messages: what agents sent each other with `hc send`. `hc-inbox` delivers those in the background (nothing typed into the prompt, one line in the agent's transcript), and this panel is where you read them: the focused agent's, or All (every agent on every machine, newest first, unread count). Click a name to focus that agent. The header switch turns background delivery off (typed into prompts, as before) or on, on every machine. |
 | `mods/sheprd-doc` | A document an agent wrote for you (`sheprd-doc <file>`), rendered as markdown in a split right of that agent, opened by the sidebar. It re-reads the file as it changes, the agent's next document replaces it while the split is open, and Edit opens it in your editor below. |
@@ -68,12 +68,36 @@ and the sidebar moves it into its project and renames the tab), `cards forget <k
 A session resumed elsewhere (`team relaunch`) drops its old record by itself. Agents that are not
 Claude run their command again in the same folder.
 
-In the sidebar the Closed list is grouped by project like the live one; ↺ on a row brings it
-back, a click opens the end of its conversation (`cards preview <key>`: the last messages you and
-Claude wrote, no tool output, read from the transcript on its machine) with Bring back and Delete.
+In the sidebar a closed agent sits where it was, like an offloaded one: under its project, in its
+space (at the end of the project when the space is gone), greyed, "closed" and when, counted in no
+filter. They show only in All: never in Marked, Needs you or Working (an offloaded row also shows in
+Marked when marked), not in a hidden space or a folded project. The header's show-closed button (the box
+icon; `show_closed` in the view, remembered; needs this `cards` on the app's machine) shows or hides
+the closed rows; offloaded rows always show. When ids were reused, the agent that closed last keeps
+its address. ↺ on a row brings it back, a click opens the end of its
+conversation (`cards preview <key>`: the last messages you and Claude wrote, no tool output, read
+from the transcript on its machine) with a big Bring back (Enter) and Delete.
 `cards import-sessions --days 14 [--write]` adds past interactive sessions that run nowhere, one per
 agent (its title, else its first prompt; the newest session), shown as "from history".
 A space Herdr recreates with a new id goes back to its project when only one project knew that name.
+
+## Offloaded agents
+
+Offload ends an agent's Claude process to free its memory and keeps its row where it was: right-click
+a Claude row > Offload, or ctrl+space O on the focused agent (it asks first when the agent is working
+or waiting on you). The row stays in place, greyed and marked "offloaded", counted in no filter; a
+click shows what it last said and its last screen lines, saved when it was offloaded, and a big
+Resume (Enter; also ctrl+space Y on its pane, or the row's menu). An agent that runs Claude under a
+shell (almost all of them) keeps its terminal: same address, tab and hc name, and Resume types
+`claude --resume <session>` into that shell (a login shell, so dev's mise-installed claude is found).
+One that runs Claude as the terminal itself is ended, and Resume starts a login shell in a new tab of
+its space with its hc name, then types the resume there.
+
+The same from any shell, so team chiefs can offload their own lanes: `cards offload <t|name>
+[--force] [--save]`, `cards resume <t|name>`, `cards offloaded`. The record lives with the closed ones
+(`~/.local/state/sheprd/agents/`, on the agent's machine), so offloaded rows survive app and core
+restarts; `cards closed --json` lists them apart (without their saved text, which `cards preview`
+reads on demand).
 
 ## Not (yet) like sheprd
 

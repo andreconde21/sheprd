@@ -1,6 +1,6 @@
 // The sheprd layout's sidebar header: Herdr's workspace-chrome with the sheprd
 // name and mark, and every sidebar control as an icon next to the sidebar
-// toggle: Search, Settings, detailed/compact rows, Add machine. The layout has
+// toggle: Search, Settings, show closed, detailed/compact rows, Add machine. The layout has
 // no footer.
 // Those live in the hub's `sheprd-view` document (herdr-app/CONTRACT.md),
 // written through the `cards` CLI like the sidebar does.
@@ -69,6 +69,11 @@ export default class SheprdChrome extends View {
       this.button("settings", h_flex().relative().child(svg("mods/workspace-chrome/settings.svg").size(15))
           .when(ready, b => b.child(div().absolute().top(-2).right(-2).size(6).rounded_full().bg(t.accent))),
         () => run("app.settings"), ready ? "Settings (an update is ready)" : "Settings"),
+      // Closed agents in their place in the list, greyed, or not shown.
+      this.button("closed", svg(`mods/sheprd-chrome/${v.show_closed ? "closed-on" : "closed-off"}.svg`).size(15),
+        () => saveView({ show_closed: !v.show_closed }),
+        v.show_closed ? "Showing closed agents in their place. Click to hide them" : "Closed agents hidden. Click to show them in their place",
+        Boolean(v.show_closed)),
       this.button("density", svg(`mods/sheprd-chrome/${detailed ? "detailed" : "compact"}.svg`).size(15),
         () => saveView({ density: detailed ? "compact" : "detailed" }),
         detailed ? "Detailed rows (two lines). Click for compact" : "Compact rows (one line). Click for detailed"),
