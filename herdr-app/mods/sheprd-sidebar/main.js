@@ -524,7 +524,10 @@ function ghostAgents(offloaded, live) {
 // dragged order keeps its slot; else address#born.
 function closedAgents(crows, taken) {
   const out = [];
-  for (const row of crows) {
+  // Newest first: when ids were reused, the agent that closed last keeps its
+  // plain address (its marks and its place in a dragged order).
+  const when = (row) => Date.parse(row.rec.closed_at ?? "") || row.rec.born || 0;
+  for (const row of [...crows].sort((x, y) => when(y) - when(x))) {
     const rec = row.rec;
     const on = (raw) => (raw ? (row.machine === "local" ? raw : `${row.machine}/${raw}`) : null);
     let address = ghostAddress(row.machine, rec);
@@ -538,6 +541,21 @@ function closedAgents(crows, taken) {
       title: rec.title ?? "", pane_name: null, seq: 0, pinned: false, focused: false,
       closed: row,
     });
+  }
+  return out;
+}
+
+// A dragged order, saved: the entries it could not see (closed rows while
+// show closed is off, agents in hidden spaces) stay after the entry they
+// followed. address#born ids are never saved: they are only a closed row's
+// stand-in and come back by space order.
+function keepUnseen(old, order) {
+  const out = order.filter((k) => !k.includes("#"));
+  const seen = new Set(order);
+  let after = -1;
+  for (const k of old) {
+    if (seen.has(k)) after = out.indexOf(k);
+    else if (!k.includes("#")) out.splice(++after, 0, k);
   }
   return out;
 }
@@ -891,15 +909,15 @@ export default class SheprdSidebar extends View {
   // A closed agent in its place, like an offloaded one: greyed, a hollow dot,
   // "closed" and when in the age's place, ↺ to bring it back. Click: how its
   // conversation ended, and Bring back; right-click: the menu.
-  closedRow(t, r, detailed) {
+  closedRow(t, r, detailed, busyAll, now) {
     const row = r.a.closed;
     const rec = row.rec;
     const id = closedId(row);
-    const busy = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {})[id];
+    const busy = busyAll[id];
     const machine = row.machine !== "local" ? machineTag(row.machine) : "";
     const space = row.spaceName || rec.tab_name || rec.cwd || "";
     const label = closedName(rec);
-    const when = closedWhen(rec, Date.now());
+    const when = closedWhen(rec, now);
     const marker = div().flex_none().text_size(10.5).text_color(t.dim).child(busy ?? (rec.superseded ? "replaced" : "closed"));
     const back = rec.superseded ? null
       : div().id(`cb-${id}`).flex_none().w(22).h(20).rounded(5).flex().items_center().justify_center().text_size(13)
@@ -1544,7 +1562,8 @@ export default class SheprdSidebar extends View {
     const at = rest.indexOf(d.overRow);
     if (at < 0) return;
     rest.splice(below ? at + 1 : at, 0, d.address);
-    saveView({ projects: view().projects.map((x) => (x.name === d.from ? { ...x, order: rest } : x)) });
+    const old = view().projects.find((x) => x.name === d.from)?.order ?? [];
+    saveView({ projects: view().projects.map((x) => (x.name === d.from ? { ...x, order: keepUnseen(old, rest) } : x)) });
   }
 
   // ---- the list -----------------------------------------------------------
@@ -1716,6 +1735,7 @@ export default class SheprdSidebar extends View {
     // (the view's show_closed; missing means off).
     const closed = /** @type {Record<string, any[]>} */ (shared("sheprd.closed") ?? {});
     const crows = v.show_closed === true ? closedRowsCached(v.projects, allSpaces, closed) : [];
+    const closedBusyNow = /** @type {Record<string, string>} */ (shared("sheprd.closed.busy") ?? {});
     const closing = new Set([.../** @type {string[]} */ (shared("sheprd.closing") ?? []), .../** @type {string[]} */ (shared("sheprd.offloading") ?? [])]);
     const cards = cardsByAddress();
     const dismissed = new Set(m.dismissed);
@@ -1874,7 +1894,7 @@ export default class SheprdSidebar extends View {
     const info = Boolean(shared("sheprd.info")) || Boolean(this.shiftInfo);
     const row = (r) => {
       if (r.offloaded) return this.ghostRow(t, r, closing.has(r.a.address), detailed);
-      if (r.closed) return this.closedRow(t, r, detailed);
+      if (r.closed) return this.closedRow(t, r, detailed, closedBusyNow, now);
       const a = r.a;
       const machine = a.address.includes("/") ? machineTag(a.address.split("/")[0]) : "";
       const when = this.changed[a.address]?.at;

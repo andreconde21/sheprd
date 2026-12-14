@@ -70,8 +70,11 @@ Claude run their command again in the same folder.
 
 In the sidebar a closed agent sits where it was, like an offloaded one: under its project, in its
 space (at the end of the project when the space is gone), greyed, "closed" and when, counted in no
-filter. The header's show-closed button (the box icon; `show_closed` in the view, remembered) shows or
-hides these rows; offloaded rows always show. ↺ on a row brings it back, a click opens the end of its
+filter. Like offloaded rows they show in All, and in Marked when the agent was marked; not in Needs
+you or Working, not in a hidden space or a folded project. The header's show-closed button (the box
+icon; `show_closed` in the view, remembered; needs this `cards` on the app's machine) shows or hides
+the closed rows; offloaded rows always show. When ids were reused, the agent that closed last keeps
+its address. ↺ on a row brings it back, a click opens the end of its
 conversation (`cards preview <key>`: the last messages you and Claude wrote, no tool output, read
 from the transcript on its machine) with a big Bring back (Enter) and Delete.
 `cards import-sessions --days 14 [--write]` adds past interactive sessions that run nowhere, one per

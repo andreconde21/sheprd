@@ -1025,7 +1025,7 @@ class ClosedAgentTests(unittest.TestCase):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as f:
             js = f.read()
         for needle in ('"close", terminal, "--save"', '"bring-back", row.rec.key', '"forget", row.rec.key',
-                       '"closed", "--json"', "Close, keep for later", "closedAgents(", "this.closedRow(t, r, detailed)"):
+                       '"closed", "--json"', "Close, keep for later", "closedAgents(", "this.closedRow(t, r, detailed"):
             self.assertIn(needle, js)
 
 
@@ -1376,12 +1376,27 @@ class ClosedInPlaceTests(unittest.TestCase):
         return {"machine": machine, "rec": rec, "project": project, "spaceName": "api", "spaceAlive": alive}
 
     def test_its_old_address_while_free_else_address_and_born(self):
+        # Newest first: the agent that closed last keeps the plain address.
         got = self.closed_agents([self.row("t1", 5), self.row("t1", 9), self.row("t2", 3)], ["t2"])
-        self.assertEqual([a[0] for a in got], ["t1", "t1#9", "t2#3"])
+        self.assertEqual([a[0] for a in got], ["t1", "t1#5", "t2#3"])
+
+    def keep_unseen(self, old, order):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source[source.index("function keepUnseen("):source.index("function busyOffload(")]
+        result = subprocess.run(["node", "-e", block + f"\nconsole.log(JSON.stringify(keepUnseen({json.dumps(old)}, {json.dumps(order)})));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_drag_keeps_the_entries_it_could_not_see(self):
+        # t2 was hidden (closed rows off): it stays after t1, where it was; t9#4 stand-ins are dropped.
+        self.assertEqual(self.keep_unseen(["t1", "t2", "t3", "t9#4"], ["t3", "t1"]), ["t3", "t1", "t2"])
+        self.assertEqual(self.keep_unseen(["t2", "t1"], ["t1", "t5#2"]), ["t2", "t1"])
 
     def test_a_remote_agent_keeps_its_machine_and_a_dead_space_leaves_only_its_project(self):
         got = self.closed_agents([self.row("t4", 1, machine="dev"), self.row("t5", 2, alive=False, project="LF")], [])
-        self.assertEqual(got, [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
+        self.assertEqual(sorted(got), [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
