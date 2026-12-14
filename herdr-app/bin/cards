@@ -1841,17 +1841,18 @@ def cmd_offload(args):
     state = agent_state(t)
     if state in ("working", "blocked") and not args.force:
         fail(f"{terminal} is {'working' if state == 'working' else 'waiting on you'}; offload it anyway with --force", 2)
+    # Jobs its shell runs next to Claude end with its terminal: ask before anything (a save turn) runs.
+    if not getattr(args, "keep_shell", False) and not args.force and t.get("pid") != pid:
+        jobs = shell_jobs(t.get("pid"), pid)
+        if jobs:
+            fail(f"{terminal}'s shell still runs {len(jobs)} job(s) that ending its terminal would end: "
+                 + "; ".join(jobs[:3]) + " (--keep-shell keeps them)", 3)
     t = save_and_check(terminal, t, args, "offloaded", "offloading", OFFLOAD_SAVE_NOTE)
     pid, prog = fg_of(t)
     if prog != "claude" or session_of_pid(pid) != session:
         fail(f"{terminal} no longer runs that session; not offloaded")
     shell = os.path.basename(((t.get("argv") or [""])[0]) or "") in SHELLS and t.get("pid") != pid
     in_place = shell and bool(getattr(args, "keep_shell", False))
-    if shell and not in_place and not args.force:
-        jobs = shell_jobs(t.get("pid"), pid)
-        if jobs:
-            fail(f"{terminal}'s shell still runs {len(jobs)} job(s) that ending its terminal would end: "
-                 + "; ".join(jobs[:3]) + " (--keep-shell keeps them)", 3)
     key = f"{t['address']}@{t.get('created_ms') or 0}"
     old = next((r for r in read_records() if r["key"] == key), None)
     rec = record_from(t, session=session, old=old)
