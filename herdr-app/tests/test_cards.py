@@ -1413,6 +1413,49 @@ class RelinkTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def js(self, expr):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// relink:begin", 1)[1].split("// relink:end", 1)[0].split("\n", 1)[1]
+        result = subprocess.run(["node", "-e", "const spaces = () => [];\n" + block + f"\nconsole.log(JSON.stringify({expr}));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_recreated_space_follows_its_agent_even_when_its_name_is_ambiguous(self):
+        # mnt-chief's space "Projects" got a new id; dead "Projects" refs sit in two projects,
+        # so the name rule gives up, but its agent was placed by hand in Maintenances.
+        view = {"projects": [
+            {"name": "Cockpit", "members": ["dev/Projects#dev/spA"]},
+            {"name": "Prospecting", "members": ["dev/Projects#dev/spB"], "match": ["projects"]},
+            {"name": "Maintenances", "members": ["dev/Projects#dev/spOLD"], "agents": ["dev/mnt-chief"]}], "hidden": []}
+        live = [{"id": "dev/spNEW", "name": "Projects", "machine": "dev"}]
+        got = self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/spNEW', ['dev/mnt-chief']]]))")
+        self.assertEqual(got["projects"][2]["members"], ["dev/Projects#dev/spNEW"])
+        self.assertEqual(got["projects"][0]["members"], ["dev/Projects#dev/spA"])
+        # Without its agent's name it stays put (ambiguous): nothing moves.
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']))"))
+
+    def test_a_space_already_placed_by_ref_is_left_alone(self):
+        view = {"projects": [{"name": "A", "members": ["dev/x#dev/sp1"]}, {"name": "B", "members": [], "agents": ["dev/a1"]}], "hidden": []}
+        live = [{"id": "dev/sp1", "name": "x", "machine": "dev"}]
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, {json.dumps(live)}, new Set(['dev']), new Map([['dev/sp1', ['dev/a1']]]))"))
+
+    def test_a_move_takes_its_agents_and_is_not_pulled_back(self):
+        space = {"id": "dev/sp1", "name": "Projects", "machine": "dev"}
+        projects = [{"name": "Prospecting", "members": ["dev/Projects#dev/sp1", "dev/Projects#dev/spDEAD"], "agents": ["dev/mnt-chief"]},
+                    {"name": "Maintenances", "members": []}]
+        live = "{ids: new Set(['dev/sp1']), ready: new Set(['dev'])}"
+        got = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, 'Maintenances', ['dev/mnt-chief'], {live})")
+        self.assertEqual(got[0]["members"], [])  # its dead twin went too: it would pull it back
+        self.assertEqual(got[0]["agents"], [])
+        self.assertEqual(got[1], {"name": "Maintenances", "members": ["dev/Projects#dev/sp1"], "agents": ["dev/mnt-chief"]})
+        # Moved to Other: out of every project, its agents with it; the relink then leaves it there.
+        other = self.js(f"placed({json.dumps(projects)}, {json.dumps(space)}, null, ['dev/mnt-chief'], {live})")
+        self.assertEqual(other[0]["members"], [])
+        view = {"projects": other + [{"name": "Maintenances", "members": []}], "hidden": []}
+        self.assertIsNone(self.js(f"relinked({json.dumps(view)}, [{json.dumps(space)}], new Set(['dev']), new Map([['dev/sp1', ['dev/mnt-chief']]]))"))
+
     def test_a_recreated_space_goes_back_to_the_one_project_that_had_it(self):
         view = {"projects": [{"name": "Infra", "members": ["local/Bluehost#spOLD", "local/~#spX"]},
                              {"name": "Cockpit", "members": ["local/~#spY"]}], "hidden": []}

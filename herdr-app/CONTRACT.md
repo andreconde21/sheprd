@@ -139,6 +139,11 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   rest go to Other. `short` is the two-letter rail tag.
 - `order` on a project (optional): agent addresses in the order the user
   dragged them; agents it doesn't list follow in the spaces' order.
+- `agents` on a project (optional): `machine/<hc name>` (`local` for the hub)
+  of the agents whose space was moved there by hand. A space that comes back
+  with a new id (relaunch, resume or bring-back in a new space, a core
+  restart) goes to the one project holding one of its agents' names, before
+  any name or match rule. A move takes the names out of every other project.
 - `filter`: `needs-you` | `working` | `marked` | `all`.
 - `active_only` and `marks.kept`: sheprd's Active view. The app's sidebar no
   longer offers it (Marked covers it) and leaves them as they are.
@@ -228,6 +233,11 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   rest go to Other. `short` is the two-letter rail tag.
 - `order` on a project (optional): agent addresses in the order the user
   dragged them; agents it doesn't list follow in the spaces' order.
+- `agents` on a project (optional): `machine/<hc name>` (`local` for the hub)
+  of the agents whose space was moved there by hand. A space that comes back
+  with a new id (relaunch, resume or bring-back in a new space, a core
+  restart) goes to the one project holding one of its agents' names, before
+  any name or match rule. A move takes the names out of every other project.
 - `filter`: `needs-you` | `working` | `marked` | `all`.
 - `active_only` and `marks.kept`: sheprd's Active view. The app's sidebar no
   longer offers it (Marked covers it) and leaves them as they are.
