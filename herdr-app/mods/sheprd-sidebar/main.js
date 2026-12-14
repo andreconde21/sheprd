@@ -1450,6 +1450,10 @@ export default class SheprdSidebar extends View {
     const open = this.teamOpen.has(name);
     const needs = team.filter((r) => r.needs).length;
     const live = team.filter((r) => !r.offloaded && !r.closed).length;
+    const off = team.filter((r) => r.offloaded).length;
+    const gone = team.filter((r) => r.closed).length;
+    // "3 agents · 1 offloaded · 2 closed": the counts that are there.
+    const what = [live || !(off + gone) ? `${live} agent${live === 1 ? "" : "s"}` : null, off ? `${off} offloaded` : null, gone ? `${gone} closed` : null].filter(Boolean).join(" · ");
     const top = team.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
     const line = h_flex().id(`tm-${name}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
       .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1464,7 +1468,7 @@ export default class SheprdSidebar extends View {
         cx.notify();
       })
       .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10).flex_none())
-      .child(div().flex_none().child(`${live} agent${live === 1 ? "" : "s"}`))
+      .child(div().flex_none().child(what))
       .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
       .child(div().flex_1())
       .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0)));
