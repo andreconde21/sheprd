@@ -1025,7 +1025,7 @@ class ClosedAgentTests(unittest.TestCase):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as f:
             js = f.read()
         for needle in ('"close", terminal, "--save"', '"bring-back", row.rec.key', '"forget", row.rec.key',
-                       '"closed", "--json"', "Close, keep for later", "closedSection("):
+                       '"closed", "--json"', "Close, keep for later", "closedAgents(", "this.closedRow(t, r, detailed)"):
             self.assertIn(needle, js)
 
 
@@ -1228,6 +1228,12 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(sent[0], "run")  # a new terminal, not a send into the stranger
 
 
+class ViewKeysTests(unittest.TestCase):
+    def test_the_show_closed_toggle_is_a_view_key(self):
+        # The header's show-closed button writes it with `cards view-set`.
+        self.assertIn("show_closed", cards.VIEW_KEYS)
+
+
 class ImportSessionsTests(unittest.TestCase):
     """`cards import-sessions`: past Claude sessions into the closed list, one per agent."""
 
@@ -1349,6 +1355,33 @@ class ProjectOfTests(unittest.TestCase):
         self.assertEqual(self.project_of(projects, {"id": None, "name": "", "machine": "dev", "folder": "/root/Projects/LF-Seguros-Web"}), "LF")
         self.assertIsNone(self.project_of(projects, {"id": "x", "name": "other", "machine": None, "folder": "/tmp"}))
         self.assertIsNone(self.project_of(projects, None))
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's closedAgents block")
+class ClosedInPlaceTests(unittest.TestCase):
+    """Closed agents become rows where they were: an id of their own, their space only while it lives."""
+
+    def closed_agents(self, crows, taken):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        ghost = next(line for line in source.splitlines() if line.startswith("const ghostAddress ="))
+        block = source[source.index("function closedAgents("):source.index("function busyOffload(")]
+        script = (ghost + "\n" + block + f"\nconsole.log(JSON.stringify(closedAgents({json.dumps(crows)}, new Set({json.dumps(taken)})).map(a => [a.address, a.space, a.closed.project])));")
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def row(self, terminal, born, machine="local", alive=True, project="P"):
+        rec = {"key": f"{terminal}@{born}", "terminal": terminal, "born": born, "labels": {"herdr.space": "sp1", "herdr.tab": "tb1"}}
+        return {"machine": machine, "rec": rec, "project": project, "spaceName": "api", "spaceAlive": alive}
+
+    def test_its_old_address_while_free_else_address_and_born(self):
+        got = self.closed_agents([self.row("t1", 5), self.row("t1", 9), self.row("t2", 3)], ["t2"])
+        self.assertEqual([a[0] for a in got], ["t1", "t1#9", "t2#3"])
+
+    def test_a_remote_agent_keeps_its_machine_and_a_dead_space_leaves_only_its_project(self):
+        got = self.closed_agents([self.row("t4", 1, machine="dev"), self.row("t5", 2, alive=False, project="LF")], [])
+        self.assertEqual(got, [["dev/t4", "dev/sp1", "P"], ["t5", None, "LF"]])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's relink block")
