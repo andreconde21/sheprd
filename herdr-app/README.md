@@ -87,11 +87,12 @@ Offload ends an agent's Claude process to free its memory and keeps its row wher
 a Claude row > Offload, or ctrl+space O on the focused agent (it asks first when the agent is working
 or waiting on you). The row stays in place, greyed and marked "offloaded", counted in no filter; a
 click shows what it last said and its last screen lines, saved when it was offloaded, and a big
-Resume (Enter; also ctrl+space Y on its pane, or the row's menu). An agent that runs Claude under a
-shell (almost all of them) keeps its terminal: same address, tab and hc name, and Resume types
-`claude --resume <session>` into that shell (a login shell, so dev's mise-installed claude is found).
-One that runs Claude as the terminal itself is ended, and Resume starts a login shell in a new tab of
-its space with its hc name, then types the resume there.
+Resume (Enter; also ctrl+space Y on its pane, or the row's menu). Offload ends Claude cleanly, then
+its terminal, so its tab goes too; Resume starts a login shell in a new tab of its space with its hc
+name and tab name, and types `claude --resume <session>` there (a login shell, so dev's
+mise-installed claude is found). `cards offload --keep-shell` keeps the terminal's shell and tab
+instead, and Resume then types into that shell. Offload is the one way to put a Claude agent away:
+the menu's "Close, keep for later" is only for other terminals.
 
 The same from any shell, so team chiefs can offload their own lanes: `cards offload <t|name>
 [--force] [--save]`, `cards resume <t|name>`, `cards offloaded`. The record lives with the closed ones

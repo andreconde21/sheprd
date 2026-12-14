@@ -1591,6 +1591,25 @@ def job_text(cmdline):
     return re.sub(r"\s+", " ", text).strip()[:80]
 
 
+def shell_jobs(shell_pid, claude_pid):
+    """What the terminal's own shell runs besides Claude (`npm run dev &`, then `claude`):
+    ending the terminal ends them too."""
+    if not shell_pid:
+        return []
+    out = []
+    for child in children_of(int(shell_pid)).get(int(shell_pid), []):
+        if str(child) == str(claude_pid):
+            continue
+        try:
+            with open(f"/proc/{child}/cmdline", "rb") as handle:
+                cmdline = handle.read().replace(b"\0", b" ").decode("utf8", "replace").strip()
+        except OSError:
+            continue
+        text = re.sub(r"\s+", " ", cmdline)[:80]
+        out.append(f"pid {child}: {text}")
+    return out
+
+
 def running_jobs(pid):
     """Shells the agent left running (background jobs, watchers and what they run): killing
     the agent would end them. MCP servers and other helpers are not counted."""
@@ -1670,7 +1689,7 @@ def cmd_close(args):
 
 
 OFFLOAD_SAVE_NOTE = ("You are about to be offloaded to free memory: your process ends, your row stays in the app, and "
-                     "the same session resumes in this terminal when André picks it up again. Save what you need now "
+                     "the same session resumes in a new tab of this space when André picks it up again. Save what you need now "
                      "(your state file: current cards, next steps), including every scheduled wakeup, /loop or cron "
                      "job you set in this session with its time: they do not survive. Then end your turn.")
 RESTART_SAVE_NOTE = ("You are about to be restarted in place to free memory: the same session resumes in this terminal "
@@ -1807,10 +1826,10 @@ def end_claude(terminal, pid):
 
 
 def cmd_offload(args):
-    """Save where an agent is and what it last said, then end its Claude process. A terminal that
-    runs Claude under a shell keeps running (the shell: same address, tab and hc name), so `cards
-    resume` types the resume into it; one that runs Claude itself is ended, and resume starts a new
-    one in its space."""
+    """Save where an agent is and what it last said, then end its Claude process and its terminal
+    (its tab goes; its row waits in the app), and `cards resume` starts it in a new tab of its space,
+    with its hc name. With --keep-shell a terminal that runs Claude under a shell keeps running
+    (same address, tab and hc name), and resume types the resume into it."""
     terminal = args.terminal_ref
     t = hc_json("get", terminal, timeout=5) or fail(f"no terminal {terminal}")
     if t.get("state") != "live":
@@ -1822,11 +1841,18 @@ def cmd_offload(args):
     state = agent_state(t)
     if state in ("working", "blocked") and not args.force:
         fail(f"{terminal} is {'working' if state == 'working' else 'waiting on you'}; offload it anyway with --force", 2)
+    # Jobs its shell runs next to Claude end with its terminal: ask before anything (a save turn) runs.
+    if not getattr(args, "keep_shell", False) and not args.force and t.get("pid") != pid:
+        jobs = shell_jobs(t.get("pid"), pid)
+        if jobs:
+            fail(f"{terminal}'s shell still runs {len(jobs)} job(s) that ending its terminal would end: "
+                 + "; ".join(jobs[:3]) + " (--keep-shell keeps them)", 3)
     t = save_and_check(terminal, t, args, "offloaded", "offloading", OFFLOAD_SAVE_NOTE)
     pid, prog = fg_of(t)
     if prog != "claude" or session_of_pid(pid) != session:
         fail(f"{terminal} no longer runs that session; not offloaded")
-    in_place = os.path.basename(((t.get("argv") or [""])[0]) or "") in SHELLS and t.get("pid") != pid
+    shell = os.path.basename(((t.get("argv") or [""])[0]) or "") in SHELLS and t.get("pid") != pid
+    in_place = shell and bool(getattr(args, "keep_shell", False))
     key = f"{t['address']}@{t.get('created_ms') or 0}"
     old = next((r for r in read_records() if r["key"] == key), None)
     rec = record_from(t, session=session, old=old)
@@ -1852,6 +1878,8 @@ def cmd_offload(args):
             unload(rec)
             fail(f"{terminal}: Claude did not end; it is not offloaded")
     else:
+        if shell:
+            end_claude(terminal, pid)  # let Claude end cleanly first; the kill below ends it anyway
         subprocess.run([hc_binary(), "kill", terminal], capture_output=True, timeout=15)
         wait_state(terminal, lambda x: not x or x.get("state") != "live", 20)
         subprocess.run([hc_binary(), "rm", terminal], capture_output=True, timeout=15)
@@ -2421,6 +2449,7 @@ def main():
     p.add_argument("--tab-index", type=int)
     p.add_argument("--project")
     p.add_argument("--order", type=int, help="its place in its project's list (for apps)")
+    p.add_argument("--keep-shell", action="store_true", help="keep its terminal's shell (and tab): resume types into it")
     p.set_defaults(func=cmd_offload)
 
     p = sub.add_parser("offloaded", help="offloaded agents waiting to be resumed")
