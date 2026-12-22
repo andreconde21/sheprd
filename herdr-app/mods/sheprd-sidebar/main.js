@@ -2275,6 +2275,9 @@ export default class SheprdSidebar extends View {
         hov ? JSON.stringify([this.facts.get(hov) ?? null, this.factsAt.get(hov.includes("/") ? hov.split("/")[0] : "local") ?? null, ((pn) => (pn ? [pn.cwd ?? null, pn.branch ?? null] : null))(panes().find((x) => x.pane === g.rows.find((r) => r.a.address === hov)?.a.pane))]) : "",
         ...g.rows.map(rowSig)].join("\u0002"));
     }
+    // No group views yet (nothing to release): start them now, so a first
+    // render the host cuts still gets them made.
+    if (this.groups.size === 0) this.groupSigs = sigs;
     // A group's own render: its header and rows, with a budget of its own.
     this.groupDraw = (key) => {
       const g = byKey.get(key);
