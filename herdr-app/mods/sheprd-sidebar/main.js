@@ -2254,7 +2254,7 @@ export default class SheprdSidebar extends View {
 
     // What each group shows, as one string: a group draws again only when it
     // changes (syncGroups). Anything a row or header reads goes in.
-    const ui = JSON.stringify([info, detailed, v.filter, v.machine_tags ?? null, v.other_muted ?? null, t.chrome, t.foreground, t.accent ?? null,
+    const ui = JSON.stringify([info, detailed, v.filter, v.machine_tags ?? null, v.other_muted ?? null, t,
       this.drag?.moved ? [this.drag.name ?? null, this.drag.space ?? null, this.drag.from ?? null, this.drag.over ?? null, this.drag.overRow ?? null, this.drag.address ?? null] : null]);
     const minute = Math.floor(now / 60000);
     const rowSig = (r) => {
@@ -2272,9 +2272,9 @@ export default class SheprdSidebar extends View {
       const hov = g.rows.some((r) => r.a.address === this.hovered) ? this.hovered : "";
       byKey.set(key, g);
       sigs.set(key, [ui, JSON.stringify(g.project), g.other ? 1 : 0, this.teamOpen?.has(g.project.name) ? 1 : 0, hov,
-        hov ? JSON.stringify(this.facts.get(hov) ?? null) : "", ...g.rows.map(rowSig)].join("\u0002"));
+        hov ? JSON.stringify([this.facts.get(hov) ?? null, this.factsAt.get(hov.includes("/") ? hov.split("/")[0] : "local") ?? null, ((pn) => (pn ? [pn.cwd ?? null, pn.branch ?? null] : null))(panes().find((x) => x.pane === g.rows.find((r) => r.a.address === hov)?.a.pane))]) : "",
+        ...g.rows.map(rowSig)].join("\u0002"));
     }
-    this.groupSigs = sigs;
     // A group's own render: its header and rows, with a budget of its own.
     this.groupDraw = (key) => {
       const g = byKey.get(key);
@@ -2294,7 +2294,7 @@ export default class SheprdSidebar extends View {
       return missed ? el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`${missed} more not drawn: this update ran long. They come back in a few seconds.`)) : el;
     };
 
-    return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
+    const out = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
       // Settings (detailed/compact) sit in the header (sheprd-chrome); the
       // filters stay here.
       .child(h_flex().px(10).pt(10).pb(6).gap(4).flex_none().items_center().min_w(0)
@@ -2329,5 +2329,9 @@ export default class SheprdSidebar extends View {
         .when(v.hidden.length > 0, (el) => el.children(this.hiddenSection(t, v, everyRow)))
         .when(left() > 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim)
           .child(`${left()} more not drawn: this update ran long. They come back in a second, or fold a project.`))));
+    // Only a render that got this far is the one shown: one the host cut keeps
+    // the frame before it, whose groups must stay (syncGroups releases the rest).
+    this.groupSigs = sigs;
+    return out;
   }
 }

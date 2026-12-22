@@ -1452,6 +1452,14 @@ console.log(JSON.stringify(groupWork(new Map(Object.entries({json.dumps(want)}))
         self.assertIn("this.groups.get(groupKey(g))?.entity ?? this.dropTarget(", source)
         self.assertIn("cx.timer.every(GROUP_TICK_MS, (cx) => this.syncGroups(cx))", source.split("export default class SheprdSidebar", 1)[1].split("\n  render(", 1)[0])
 
+    def test_groups_are_released_only_after_a_finished_render(self):
+        # A render the host cuts keeps the old frame and its groups mounted.
+        source = self.source()
+        render = source.split("export default class SheprdSidebar", 1)[1].split("\n  render(", 1)[1]
+        tail = render.split("const out = v_flex()", 1)[1]
+        self.assertIn("this.groupSigs = sigs;\n    return out;", tail)
+        self.assertEqual(render.count("this.groupSigs = sigs"), 1)
+
     def test_group_handlers_read_the_view_when_they_run(self):
         # A group's handlers come from the render that last drew it: a fold
         # that used that render's view would undo a newer fold of another project.
