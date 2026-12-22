@@ -920,6 +920,38 @@ function duration(ms) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
+// groups:begin (run in node by tests/test_cards.py)
+// Each project draws in its own retained child view. One render that built
+// every row ran 42-81 ms with ~70 agents (about 20 ms of setup, then ~1.5 ms a
+// row), the host cuts a render at ~50 ms, and the rows left out changed from
+// one render to the next: the list flashed, and a project opened low in the
+// list stayed empty. Now the sidebar's render works out the groups and a
+// signature of what each one shows; a timer redraws only the groups whose
+// signature changed, each in a render of its own.
+const GROUP_TICK_MS = 60;
+const groupKey = (g) => (g.other ? "\u0000other" : `p:${g.project.name}`);
+// The groups to create, redraw and release, given the last render's
+// signatures (want) and what each group last drew (have: key -> { sig, redraw }).
+function groupWork(want, have, now) {
+  const create = [], redraw = [], release = [];
+  for (const [key, sig] of want) {
+    const g = have.get(key);
+    if (!g) create.push(key);
+    else if (g.sig !== sig || redrawDue(g.redraw, now)) redraw.push(key);
+  }
+  for (const key of have.keys()) if (!want.has(key)) release.push(key);
+  return { create, redraw, release };
+}
+// groups:end
+
+// The sidebar (not one of its overlays) whose last render the groups draw from.
+let sidebarMain = null;
+class ProjectGroup extends View {
+  init(p) { this.key = p?.key; }
+  update(p) { this.key = p?.key; }
+  render() { return sidebarMain?.groupDraw?.(this.key) ?? div(); }
+}
+
 export default class SheprdSidebar extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -929,6 +961,9 @@ export default class SheprdSidebar extends View {
     if (p.offloaded) return this.initOffloaded(cx);
     if (p.offload) return this.initConfirmOffload(cx);
     if (p.menu) return;
+    sidebarMain = this;
+    this.groups = new Map();
+    cx.timer.every(GROUP_TICK_MS, (cx) => this.syncGroups(cx));
     this.folded = new Set();
     this.showHidden = localStorage.getItem("showHidden") === "1";
     // Each agent's last state and when it changed (ms; 0 = unknown), kept
@@ -984,6 +1019,33 @@ export default class SheprdSidebar extends View {
     loadStartable();
     cx.timer.every(60000, () => { loadStartable(); });
     cx.timer.every(30000, (cx) => { relink(); cx.notify(); });
+  }
+
+  // Creates, redraws and releases the project groups (groupWork). A drag
+  // moving between groups is noticed here: its handlers ran in a group's own
+  // view, so the sidebar draws again to tint and line the right groups.
+  syncGroups(cx) {
+    const ui = this.drag?.moved ? JSON.stringify([this.drag.over, this.drag.overRow ?? null]) : "";
+    if (ui !== (this.uiSeen ?? "")) {
+      this.uiSeen = ui;
+      cx.notify();
+    }
+    const want = this.groupSigs;
+    if (!want) return;
+    const now = Date.now();
+    const work = groupWork(want, this.groups, now);
+    for (const key of work.release) {
+      this.groups.get(key)?.entity.release();
+      this.groups.delete(key);
+    }
+    for (const key of work.redraw) {
+      const g = this.groups.get(key);
+      if (g.sig === want.get(key)) g.redraw = { ...g.redraw, tries: g.redraw.tries + 1, at: now };
+      g.sig = want.get(key);
+      cx.notify(g.entity);
+    }
+    for (const key of work.create) this.groups.set(key, { entity: cx.new(ProjectGroup, { key }), sig: want.get(key), redraw: null });
+    if (work.create.length || work.release.length) cx.notify();
   }
 
   loadFacts(machine, cx) {
@@ -1997,6 +2059,7 @@ export default class SheprdSidebar extends View {
     if (narrow()) {
       const rail = this.rail(t, grouped(rows, fixed), m);
       this.redraw = afterRender(this.redraw, 0, now); // the rail draws everything
+      this.groupSigs = null;
       return rail;
     }
     const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
@@ -2013,8 +2076,9 @@ export default class SheprdSidebar extends View {
 
     const fold = (g) => {
       if (this.drag?.moved || Date.now() - (this.droppedAt ?? 0) < 400) return;
-      if (g.other) return saveView({ other_collapsed: !v.other_collapsed });
-      saveView({ projects: v.projects.map((x) => (x.name === g.project.name ? { ...x, collapsed: !x.collapsed } : x)) });
+      // Read now: a group's handlers come from the render that last drew it.
+      if (g.other) return saveView({ other_collapsed: !view().other_collapsed });
+      saveView({ projects: view().projects.map((x) => (x.name === g.project.name ? { ...x, collapsed: !x.collapsed } : x)) });
     };
 
     const header = (g) => {
@@ -2038,7 +2102,7 @@ export default class SheprdSidebar extends View {
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           // The menu's height follows its items: 28 px each, plus padding.
-          const shown = list.filter((x) => !x.other).map((x) => x.project.name);
+          const shown = this.shownOrder ?? [];
           const at = g.other ? -1 : shown.indexOf(g.project.name);
           const moves = at < 0 ? 0 : [at > 1, at > 0, at < shown.length - 1, at < shown.length - 2].filter(Boolean).length;
           openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 260, height: 78 + 28 * moves, props: { menu: { project: g.other ? null : g.project.name, shown } } });
@@ -2085,7 +2149,7 @@ export default class SheprdSidebar extends View {
         // Press and drag onto another project: the agent's space joins it
         // (like right-click > Move to). The click that ends a drag does nothing.
         .on_mouse_down("left", (e) => {
-          if (r.space) this.drag = { space: r.space.id, address: a.address, from: projectOf(r.space, v.projects)?.name ?? null, y: e.position.y, moved: false, over: undefined, overRow: null };
+          if (r.space) this.drag = { space: r.space.id, address: a.address, from: projectOf(r.space, view().projects)?.name ?? null, y: e.position.y, moved: false, over: undefined, overRow: null };
         })
         .when(Boolean(this.drag?.moved && r.space && this.drag.space === r.space.id), (el) => el.opacity(0.5))
         // Being closed (saving its notes first): dimmed until it is gone.
@@ -2102,9 +2166,9 @@ export default class SheprdSidebar extends View {
         .on_click((e) => {
           if (this.drag?.moved || Date.now() - (this.droppedAt ?? 0) < 400) return;
           if (e.modifiers.shift) return copyAddress(a.address);
-          if (v.filter === "needs-you" && !r.held) this.held = { address: a.address, ...placed(r) };
+          if (view().filter === "needs-you" && !r.held) this.held = { address: a.address, ...placed(r) };
           run("pane.focus", { pane: a.pane });
-          if (m.unread.includes(a.address)) saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== a.address) }));
+          if (marks().unread.includes(a.address)) saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== a.address) }));
         })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
@@ -2188,6 +2252,48 @@ export default class SheprdSidebar extends View {
         .child(div().flex_none().text_color(id === "needs-you" && counts[id] ? t.blocked : t.dim).child(String(counts[id])));
     };
 
+    // What each group shows, as one string: a group draws again only when it
+    // changes (syncGroups). Anything a row or header reads goes in.
+    const ui = JSON.stringify([info, detailed, v.filter, v.machine_tags ?? null, v.other_muted ?? null, t.chrome, t.foreground, t.accent ?? null,
+      this.drag?.moved ? [this.drag.name ?? null, this.drag.space ?? null, this.drag.from ?? null, this.drag.over ?? null, this.drag.overRow ?? null, this.drag.address ?? null] : null]);
+    const minute = Math.floor(now / 60000);
+    const rowSig = (r) => {
+      const a = r.a;
+      const when = this.changed[a.address]?.at;
+      const gone = r.offloaded ? JSON.stringify(r.offloaded) : r.closed ? JSON.stringify([r.closed, closedBusyNow[closedId(r.closed)] ?? null]) : "";
+      return [a.address, a.status, a.focused ? 1 : 0, a.seq, a.pane, a.space, a.tab, a.tab_index, a.space_name, a.tab_name, a.title, a.app, a.program?.name,
+        r.dot, r.questions, r.needs ? 1 : 0, r.held ? 1 : 0, r.name, r.summary, r.ticket?.id, r.ticket?.title, r.marked ? 1 : 0, r.highlighted ? 1 : 0,
+        r.space?.id, r.space?.name, closing.has(a.address) ? 1 : 0, when ? duration(now - when) : "", gone, gone ? minute : ""].join("\u0001");
+    };
+    const sigs = new Map();
+    const byKey = new Map();
+    for (const g of list) {
+      const key = groupKey(g);
+      const hov = g.rows.some((r) => r.a.address === this.hovered) ? this.hovered : "";
+      byKey.set(key, g);
+      sigs.set(key, [ui, JSON.stringify(g.project), g.other ? 1 : 0, this.teamOpen?.has(g.project.name) ? 1 : 0, hov,
+        hov ? JSON.stringify(this.facts.get(hov) ?? null) : "", ...g.rows.map(rowSig)].join("\u0002"));
+    }
+    this.groupSigs = sigs;
+    // A group's own render: its header and rows, with a budget of its own.
+    this.groupDraw = (key) => {
+      const g = byKey.get(key);
+      if (!g) return div();
+      const start = Date.now();
+      let missed = 0;
+      const fits = (r) => {
+        if (Date.now() - start > ROW_BUDGET_MS) {
+          missed++;
+          return null;
+        }
+        return row(r);
+      };
+      const el = this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, fits))]);
+      const slot = this.groups.get(key);
+      if (slot) slot.redraw = afterRender(slot.redraw, missed, Date.now());
+      return missed ? el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`${missed} more not drawn: this update ran long. They come back in a few seconds.`)) : el;
+    };
+
     return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
       // Settings (detailed/compact) sit in the header (sheprd-chrome); the
       // filters stay here.
@@ -2217,7 +2323,9 @@ export default class SheprdSidebar extends View {
           this.shiftInfo = false;
           cx.notify();
         })
-        .children(list.map((g) => this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, (r) => budget(r, row)))])))
+        // A group's own view once it has one (syncGroups makes it within
+        // GROUP_TICK_MS); until then drawn here, within this render's budget.
+        .children(list.map((g) => this.groups.get(groupKey(g))?.entity ?? this.dropTarget(t, g, [header(g), ...(g.project.collapsed ? [] : this.teamRows(t, g, (r) => budget(r, row)))])))
         .when(v.hidden.length > 0, (el) => el.children(this.hiddenSection(t, v, everyRow)))
         .when(left() > 0, (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.dim)
           .child(`${left()} more not drawn: this update ran long. They come back in a second, or fold a project.`))));
