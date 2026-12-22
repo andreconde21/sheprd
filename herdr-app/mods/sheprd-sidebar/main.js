@@ -2275,11 +2275,8 @@ export default class SheprdSidebar extends View {
         hov ? JSON.stringify([this.facts.get(hov) ?? null, this.factsAt.get(hov.includes("/") ? hov.split("/")[0] : "local") ?? null, ((pn) => (pn ? [pn.cwd ?? null, pn.branch ?? null] : null))(panes().find((x) => x.pane === g.rows.find((r) => r.a.address === hov)?.a.pane))]) : "",
         ...g.rows.map(rowSig)].join("\u0002"));
     }
-    // No group views yet (nothing to release): start them now, so a first
-    // render the host cuts still gets them made.
-    if (this.groups.size === 0) this.groupSigs = sigs;
     // A group's own render: its header and rows, with a budget of its own.
-    this.groupDraw = (key) => {
+    const groupDraw = (key) => {
       const g = byKey.get(key);
       if (!g) return div();
       const start = Date.now();
@@ -2296,6 +2293,12 @@ export default class SheprdSidebar extends View {
       if (slot) slot.redraw = afterRender(slot.redraw, missed, Date.now());
       return missed ? el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`${missed} more not drawn: this update ran long. They come back in a few seconds.`)) : el;
     };
+    // No group views yet (nothing to release): start them now, so a first
+    // render the host cuts still gets them made.
+    if (this.groups.size === 0) {
+      this.groupDraw = groupDraw;
+      this.groupSigs = sigs;
+    }
 
     const out = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
       // Settings (detailed/compact) sit in the header (sheprd-chrome); the
@@ -2334,6 +2337,7 @@ export default class SheprdSidebar extends View {
           .child(`${left()} more not drawn: this update ran long. They come back in a second, or fold a project.`))));
     // Only a render that got this far is the one shown: one the host cut keeps
     // the frame before it, whose groups must stay (syncGroups releases the rest).
+    this.groupDraw = groupDraw;
     this.groupSigs = sigs;
     return out;
   }

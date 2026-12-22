@@ -1457,9 +1457,10 @@ console.log(JSON.stringify(groupWork(new Map(Object.entries({json.dumps(want)}))
         source = self.source()
         render = source.split("export default class SheprdSidebar", 1)[1].split("\n  render(", 1)[1]
         tail = render.split("const out = v_flex()", 1)[1]
-        self.assertIn("this.groupSigs = sigs;\n    return out;", tail)
+        self.assertIn("this.groupDraw = groupDraw;\n    this.groupSigs = sigs;\n    return out;", tail)
         self.assertEqual(render.count("this.groupSigs = sigs"), 2)
-        self.assertIn("if (this.groups.size === 0) this.groupSigs = sigs;", render)
+        self.assertEqual(render.count("this.groupDraw = groupDraw"), 2)
+        self.assertIn("if (this.groups.size === 0) {\n      this.groupDraw = groupDraw;\n      this.groupSigs = sigs;", render)
 
     def test_group_handlers_read_the_view_when_they_run(self):
         # A group's handlers come from the render that last drew it: a fold
