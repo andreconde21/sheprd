@@ -1397,7 +1397,7 @@ console.log(JSON.stringify(renders));"""
     def test_the_hover_timer_is_registered_in_init_and_the_age_marks(self):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
             source = handle.read()
-        init = source.split("  init(", 1)[1].split("\n  render(", 1)[0]
+        init = source.split("export default class SheprdSidebar", 1)[1].split("  init(", 1)[1].split("\n  render(", 1)[0]
         tick = init.split("cx.timer.every(HOVER_TICK_MS", 1)
         self.assertEqual(len(tick), 2, "the hover timer must be registered in init")
         self.assertIn("hoverDue(", tick[1].split("});", 1)[0])
@@ -1423,6 +1423,66 @@ console.log(JSON.stringify(renders));"""
 
     def test_rows_left_out_once_come_back_with_one_redraw(self):
         self.assertEqual(self.run_js("(n) => (n === 0 ? 5 : 0)"), 2)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's groups block")
+class GroupTests(unittest.TestCase):
+    """Each project draws in its own view, again only when what it shows changes."""
+
+    def source(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            return handle.read()
+
+    def work(self, want, have, now):
+        source = self.source()
+        redraw = source.split("// redraw:begin", 1)[1].split("// redraw:end", 1)[0].split("\n", 1)[1]
+        groups = source.split("// groups:begin", 1)[1].split("// groups:end", 1)[0].split("\n", 1)[1]
+        script = redraw + groups + f"""
+const have = new Map(Object.entries({json.dumps(have)}));
+console.log(JSON.stringify(groupWork(new Map(Object.entries({json.dumps(want)})), have, {now})));"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_only_a_changed_group_draws_again(self):
+        have = {"p:A": {"sig": "a1", "redraw": None}, "p:B": {"sig": "b1", "redraw": None}}
+        self.assertEqual(self.work({"p:A": "a1", "p:B": "b2"}, have, 1000), {"create": [], "redraw": ["p:B"], "release": []})
+        self.assertEqual(self.work({"p:A": "a1", "p:B": "b1"}, have, 1000), {"create": [], "redraw": [], "release": []})
+
+    def test_a_new_group_is_made_and_a_gone_one_released(self):
+        have = {"p:A": {"sig": "a1", "redraw": None}}
+        self.assertEqual(self.work({"p:B": "b1"}, have, 1000), {"create": ["p:B"], "redraw": [], "release": ["p:A"]})
+
+    def test_a_group_that_left_rows_out_draws_again_a_few_times(self):
+        left = {"left": 3, "tries": 0, "at": 0}
+        self.assertEqual(self.work({"p:A": "a1"}, {"p:A": {"sig": "a1", "redraw": left}}, 1000)["redraw"], [])
+        self.assertEqual(self.work({"p:A": "a1"}, {"p:A": {"sig": "a1", "redraw": left}}, 3000)["redraw"], ["p:A"])
+        spent = {"left": 3, "tries": 2, "at": 0}
+        self.assertEqual(self.work({"p:A": "a1"}, {"p:A": {"sig": "a1", "redraw": spent}}, 9000)["redraw"], [])
+
+    def test_the_list_mounts_each_groups_view(self):
+        source = self.source()
+        self.assertIn("this.groups.get(groupKey(g))?.entity ?? this.dropTarget(", source)
+        self.assertIn("cx.timer.every(GROUP_TICK_MS, (cx) => this.syncGroups(cx))", source.split("export default class SheprdSidebar", 1)[1].split("\n  render(", 1)[0])
+
+    def test_groups_are_released_only_after_a_finished_render(self):
+        # A render the host cuts keeps the old frame and its groups mounted.
+        source = self.source()
+        render = source.split("export default class SheprdSidebar", 1)[1].split("\n  render(", 1)[1]
+        tail = render.split("const out = v_flex()", 1)[1]
+        self.assertIn("this.groupDraw = groupDraw;\n    this.groupSigs = sigs;\n    return out;", tail)
+        self.assertEqual(render.count("this.groupSigs = sigs"), 2)
+        self.assertEqual(render.count("this.groupDraw = groupDraw"), 2)
+        self.assertIn("if (this.groups.size === 0) {\n      this.groupDraw = groupDraw;\n      this.groupSigs = sigs;", render)
+
+    def test_group_handlers_read_the_view_when_they_run(self):
+        # A group's handlers come from the render that last drew it: a fold
+        # that used that render's view would undo a newer fold of another project.
+        source = self.source()
+        fold = source.split("const fold = (g) => {", 1)[1].split("\n    };", 1)[0]
+        self.assertNotIn("v.projects", fold)
+        self.assertNotIn("v.other_collapsed", fold)
+        self.assertIn("view().projects.map(", fold)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's projectOf block")
