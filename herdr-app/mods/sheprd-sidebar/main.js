@@ -318,7 +318,7 @@ function relink() {
 // The agent menu's height: room for every project (28 px a line, plus mark,
 // read, hide, the divider, the label, Other and New project), capped so a long
 // list scrolls instead of leaving the window.
-const MENU_FIXED = 8 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, offload, close, divider, label, padding
+const MENU_FIXED = 7 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, offload (Claude) or close (others), divider, label, padding
 const menuHeight = (projects) => Math.min(MENU_FIXED + 28 * (projects + 3), 560);
 
 // Where a new tab or space can go for a project (null: Other): a tab in each of
@@ -620,10 +620,12 @@ function closeAgent(address, space, tabName, project) {
 
 // What to run by hand for a resumable closed agent: on its machine, in its folder.
 // ---- offloaded agents -----------------------------------------------------------
-// Offload ends an agent's Claude process to free its memory and keeps its row
-// where it was, greyed ("offloaded"); Resume brings the same session back, in
-// the same terminal when its shell is still there (`cards offload`/`resume` on
-// its machine, which agents can call too). Offloaded rows count as no agent.
+// Offload ends an agent's Claude process and its terminal (its tab goes) to
+// free its memory, and keeps its row where it was, greyed ("offloaded");
+// Resume brings the same session back in a new tab of its space (`cards
+// offload`/`resume` on its machine, which agents can call too). Offloaded rows
+// count as no agent. It is the one way to put a Claude agent away: Close, keep
+// for later is only for other terminals.
 
 const splitAddress = (address) => {
   const at = address.indexOf("/");
@@ -753,6 +755,8 @@ function offloadAgent(address, force) {
   runCards(args, machine, 120000).then((r) => {
     busyOffload(address, false);
     if (r && (r.code === 2 || r.code === 3)) return openConfirmOffload(address, `${firstLine(r)}.`.replace(/; offload it anyway with --force\.$/, "."));
+    // No Claude session to offload (just started, a wrapper): close it and keep it for later instead.
+    if (r && r.code === 1 && /not running a Claude session/.test(firstLine(r))) return closeAgent(address, space, a?.tab_name, project?.name ?? null);
     if (!r || r.code !== 0) return notify({ title: "Not offloaded", body: firstLine(r), level: "warning" });
     setShared("sheprd.closed.refresh", Date.now());
   }, () => busyOffload(address, false));
@@ -1594,10 +1598,10 @@ export default class SheprdSidebar extends View {
         ? item("m-unhide", "Unhide this space", unhide)
         : item("m-hide", "Hide this space", () => space && saveView({ hidden: [...view().hidden, spaceRef(space)] }), true))
       .when(agents().find((x) => x.address === address)?.app === "claude-code", (el) => el.child(item("m-offload", "Offload: end it, keep its row (ctrl+space O)", () => requestOffload(address))))
-      .child(item("m-close", "Close, keep for later", () => {
+      .when(agents().find((x) => x.address === address)?.app !== "claude-code", (el) => el.child(item("m-close", "Close, keep for later", () => {
         const a = agents().find((x) => x.address === address);
         closeAgent(address, space, a?.tab_name, space ? projectOf(space, projects)?.name ?? null : null);
-      }, true))
+      }, true)))
       .child(div().pt(4).pb(4).child(div().h(1).bg(t.border)))
       .child(div().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(`Move ${key} to`))
       // An explicit height: a flex_1 list inside the popup collapsed to nothing.
