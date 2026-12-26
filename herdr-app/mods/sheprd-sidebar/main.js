@@ -1740,7 +1740,7 @@ export default class SheprdSidebar extends View {
     const cleared = () => setShared("sheprd.selected.cleared", Date.now());
     const chiefItems = chiefs.length
       ? [label("m-cl", addresses.length > 1 ? `Put ${addresses.length} agents in a chief's team` : "Put in a chief's team"),
-        ...chiefs.map((c, i) => item(`m-c${i}`, c.label, () => { saveMarks((x) => teamJoined(x, c.id, ids)); cleared(); }))]
+        ...chiefs.map((c, i) => item(`m-c${i}`, c.label, () => { saveMarks((x) => teamJoined(x, c.id, p.menu.joinIds ?? ids)); cleared(); }))]
       : [];
     if (addresses.length > 1) {
       return v_flex().size_full().p(5).bg(t.popover).text_size(12.8)
@@ -1800,7 +1800,7 @@ export default class SheprdSidebar extends View {
     for (const { row: chief, team: members } of layout) {
       out.push(row(chief));
       if (!members?.length) continue;
-      const key = chief.a.address;
+      const key = chief.id;
       const open = always || opened.has(key);
       const needs = members.filter((r) => r.needs).length;
       const live = members.filter((r) => !r.offloaded && !r.closed).length;
@@ -1872,6 +1872,8 @@ export default class SheprdSidebar extends View {
         if (!x.moved && Math.abs(e.position.y - x.y) < 5) return;
         const was = x.moved ? x.over : undefined;
         x.moved = true;
+        // Into another project: the row it was over (a chief, say) is left behind.
+        if (was !== name) x.overRow = null;
         x.over = name;
         if (was !== name) cx.notify();
       })
@@ -1885,8 +1887,9 @@ export default class SheprdSidebar extends View {
     this.droppedAt = Date.now();
     if (d.space !== undefined) {
       const addresses = d.addresses ?? [d.address];
-      if (this.dropsOnChief(d.overRow, d)) saveMarks((x) => teamJoined(x, this.idOf.get(d.overRow), addresses.map((k) => this.idOf.get(k) ?? k)));
-      else if (d.over !== undefined && d.over !== d.from) moveAgents(addresses, d.over);
+      const elsewhere = addresses.some((k) => (this.shownInOf?.get(k) ?? d.from) !== d.over);
+      if (this.dropsOnChief(d.overRow, d)) saveMarks((x) => teamJoined(x, this.idOf.get(d.overRow), addresses.filter((k) => !this.chiefAddresses.has(k)).map((k) => this.idOf.get(k) ?? k)));
+      else if (d.over !== undefined && elsewhere) moveAgents(addresses, d.over);
       else if (addresses.length === 1 && this.reorderLine(d.overRow, d) !== 0) this.reorderAgent(d);
       if (addresses.length > 1) this.selected.clear();
     } else {
@@ -1913,7 +1916,8 @@ export default class SheprdSidebar extends View {
   dropsOnChief(address, d = this.drag?.moved ? this.drag : null) {
     if (!d || d.space === undefined || !address || d.overRow !== address) return false;
     const chiefs = this.chiefAddresses ?? new Set();
-    return chiefs.has(address) && (d.addresses ?? [d.address]).some((k) => k !== address && !chiefs.has(k));
+    if (!chiefs.has(address) || (this.shownInOf?.get(address) ?? null) !== d.over) return false;
+    return (d.addresses ?? [d.address]).some((k) => k !== address && !chiefs.has(k));
   }
 
   // Saves the project's agent order with the dragged agent next to the row it
@@ -2214,6 +2218,8 @@ export default class SheprdSidebar extends View {
     }
     const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
     this.shownOrder = list.filter((g) => !g.other).map((g) => g.project.name);
+    // The project each row is shown in (null: Other), for drops.
+    this.shownInOf = new Map(list.flatMap((g) => g.rows.map((r) => [r.a.address, g.other ? null : g.project.name])));
     // Every agent of each project in its order, filter or not, for a drop to
     // place the dragged one among all of them. Needs you sorts by urgency, so
     // agents are not reordered there.
@@ -2339,11 +2345,13 @@ export default class SheprdSidebar extends View {
           // On a selected row the menu acts on the whole selection.
           const addresses = this.selected.has(a.address) && this.selected.size > 1 ? [...this.selected] : [a.address];
           const ids = addresses.map((k) => this.idOf?.get(k) ?? k);
+          // Chiefs among them never join a team (a chief marked by address included).
+          const joinIds = addresses.filter((k) => !this.chiefAddresses?.has(k)).map((k) => this.idOf?.get(k) ?? k);
           // A chief's menu has no chiefs to join; the others list every other chief.
           const chiefs = r.highlighted && addresses.length === 1 ? [] : (this.chiefList ?? []).filter((c) => !addresses.includes(c.address));
           const member = ids.some((k) => teamMap(marks())[k]);
           const extra = (chiefs.length ? chiefs.length + 1 : 0) + (member ? 1 : 0);
-          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length + extra), props: { menu: { address: a.address, addresses, ids, chiefs, extra, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
+          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length + extra), props: { menu: { address: a.address, addresses, ids, joinIds, chiefs, extra, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
         });
       // Hovered or marked: the mark toggle (★) in place of the age.
       const age = r.marked || this.hovered === a.address
