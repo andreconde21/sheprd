@@ -1523,6 +1523,18 @@ const out = labelPlaces(rows, base, (r) => r.labels, "fw", new Set(["Outsmartis 
 return Object.fromEntries([...out].map(([k, v]) => [k, v.project]));""")
         self.assertEqual(out, {"ops-desk": "Outsmartis ops", "ops-new": "Outsmartis ops"})
 
+    def test_an_agent_moved_to_other_is_not_pulled_back_by_a_teammate(self):
+        out = self.run_js("""
+const rows = [
+  { id: "fin", labels: { "sheprd.team": "ops", "sheprd.view": "fw", "sheprd.project": "Ops", "sheprd.chief": "t38" } },
+  { id: "desk", labels: { "sheprd.team": "ops", "sheprd.view": "fw", "sheprd.project": "" } },
+  { id: "new", labels: { "sheprd.team": "ops" } },
+];
+const out = labelPlaces(rows, () => null, (r) => r.labels, "fw", new Set(["Ops"]), new Set(["t38"]));
+return Object.fromEntries([...out].map(([k, v]) => [k, [v.project, v.chief]]));""")
+        # desk was moved to Other on purpose; a new teammate takes fin's project and chief.
+        self.assertEqual(out, {"fin": ["Ops", "t38"], "desk": [None, None], "new": ["Ops", "t38"]})
+
     def test_team_layout_reads_each_rows_own_chief(self):
         out = self.run_js("""
 const rows = [{ id: "c", chief: null, c: 1 }, { id: "m", chief: "c" }, { id: "x", chief: null }];

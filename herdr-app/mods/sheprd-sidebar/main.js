@@ -103,19 +103,25 @@ function labelPlaces(rows, base, labelsOf, me, projects, chiefs) {
       continue;
     }
     const l = labelsOf(r) ?? {};
-    if (me && l["sheprd.view"] === me && projects.has(l["sheprd.project"])) {
-      out.set(r.id, { project: l["sheprd.project"], chief: chiefs.has(l["sheprd.chief"]) ? l["sheprd.chief"] : null });
-    } else if (l["sheprd.team"]) later.push([r, l["sheprd.team"]]);
+    const mine = Boolean(me) && l["sheprd.view"] === me;
+    const chief = mine && chiefs.has(l["sheprd.chief"]) ? l["sheprd.chief"] : null;
+    if (mine && projects.has(l["sheprd.project"])) out.set(r.id, { project: l["sheprd.project"], chief });
+    // Moved to Other on purpose (an empty sheprd.project): no teammate pulls it back.
+    else if (mine && l["sheprd.project"] === "") out.set(r.id, { project: null, chief });
+    else if (l["sheprd.team"]) later.push([r, l["sheprd.team"]]);
   }
   for (const [r, key] of later) {
     const mate = rows.find((x) => x !== r && (labelsOf(x) ?? {})["sheprd.team"] === key && out.get(x.id)?.project);
-    if (mate) out.set(r.id, { project: out.get(mate.id).project, chief: null, mate: mate.id });
+    if (mate) out.set(r.id, { project: out.get(mate.id).project, chief: out.get(mate.id).chief, mate: mate.id });
   }
   return out;
 }
 // teams:end
 function toggleChief(id, address) {
+  const was = marks().highlighted.some((k) => k === id || k === address);
   saveMarks((x) => chiefToggled(x, id, address));
+  // Unmarked: its team's labels let go of it too.
+  if (was) setLabels(terminals().filter((t) => [id, address].includes(t.labels?.["sheprd.chief"])).map((t) => t.address), { "sheprd.chief": "" });
 }
 
 // Marked: the user's own flag on an agent, for the Marked filter. Separate
@@ -185,9 +191,16 @@ function moveSpace(space, name) {
 // hostname, so only this sidebar reads them back (SHE-100033).
 const LABEL_TICK_MS = 10000;
 const LABEL_BATCH = 12;
+// Sent but not yet seen back in terminals(): read as if set (so a move does
+// not bounce back meanwhile), and sent again until it shows (stampLabels).
+const labelPending = new Map();
 function setLabels(addresses, kv) {
-  const pairs = Object.entries({ ...kv, "sheprd.view": shared("sheprd.hostname") ?? "" }).map(([k, v]) => `${k}=${v}`);
-  for (const a of addresses) exec("hc", ["label", a, ...pairs]).catch(() => {});
+  const all = { ...kv, "sheprd.view": shared("sheprd.hostname") ?? "" };
+  const pairs = Object.entries(all).map(([k, v]) => `${k}=${v}`);
+  for (const a of addresses) {
+    labelPending.set(a, { kv: { ...(labelPending.get(a)?.kv ?? {}), ...all }, at: Date.now() });
+    exec("hc", ["label", a, ...pairs]).catch(() => {});
+  }
 }
 
 // Agents onto project [name] (null: Other), from a drag or the menu: they
@@ -1135,16 +1148,22 @@ export default class SheprdSidebar extends View {
   // writes a tick; one already sent waits for the labels to come back.
   stampLabels() {
     const have = this.termLabels ?? new Map();
-    this.labelSent ??= new Map();
     let n = 0;
+    // Sent ones: done once seen, sent again after 30 s (a machine was offline).
+    for (const [address, p] of labelPending) {
+      const now = have.get(address);
+      if (!now) continue;
+      if (Object.entries(p.kv).every(([k, v]) => (now[k] ?? "") === v)) labelPending.delete(address);
+      else if (Date.now() - p.at > 30000 && n++ < LABEL_BATCH) setLabels([address], p.kv);
+    }
     for (const [address, want] of this.labelWant ?? []) {
-      const now = have.get(address) ?? {};
+      if (labelPending.has(address)) continue;
+      const now = have.get(address);
+      if (!now) continue; // not seen with its labels yet: nothing to compare
+      // sheprd.view goes along but is no reason to write: two computers
+      // would take turns stamping it.
       const diff = Object.entries(want).filter(([k, v]) => (now[k] ?? "") !== v);
       if (!diff.length) continue;
-      const key = JSON.stringify(diff);
-      const sent = this.labelSent.get(address);
-      if (sent && sent.key === key && Date.now() - sent.at < 60000) continue;
-      this.labelSent.set(address, { key, at: Date.now() });
       setLabels([address], Object.fromEntries(diff));
       if (++n >= LABEL_BATCH) break;
     }
@@ -1222,7 +1241,10 @@ export default class SheprdSidebar extends View {
   // keeps its last cards.
   loadCards(cx) {
     this.hcNames = hcNames();
-    this.termLabels = new Map(terminals().map((x) => [x.address, x.labels ?? {}]));
+    const ts = terminals();
+    // Only terminals that come with labels: without, nothing is compared.
+    this.termLabels = new Map(ts.filter((x) => x.labels).map((x) => [x.address, x.labels]));
+    setShared("sheprd.labels.seen", [ts.length, this.termLabels.size]); // checked on the device (SHE-100033)
     if (this.loading) return;
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -1794,7 +1816,7 @@ export default class SheprdSidebar extends View {
     const myId = ids[0] ?? address;
     const team = teamMap(m);
     const chief = m.highlighted.includes(myId) || m.highlighted.includes(address);
-    const member = ids.some((k) => team[k]);
+    const member = p.menu.member ?? ids.some((k) => team[k]);
     const chiefs = p.menu.chiefs ?? [];
     const extra = p.menu.extra ?? 0;
     const label = (id, text) => div().id(id).px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(text);
@@ -2252,7 +2274,8 @@ export default class SheprdSidebar extends View {
     // labels (SHE-100033): a reopen in a new space changes nothing.
     const me = /** @type {string} */ (shared("sheprd.hostname") ?? "");
     const termLabels = this.termLabels ?? new Map();
-    const labelsOf = (r) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels : termLabels.get(r.a.address));
+    const labelsOf = (r) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels
+      : { ...(termLabels.get(r.a.address) ?? {}), ...(labelPending.get(r.a.address)?.kv ?? {}) });
     const chiefIds = new Set([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => r.id));
     const placed_ = labelPlaces([...rows, ...ghosts], basePlace, labelsOf, me, new Set(v.projects.map((x) => x.name)), chiefIds);
     for (const [id, x] of placed_) if (x.mate && !x.chief && chiefIds.has(team[x.mate])) x.chief = team[x.mate];
@@ -2261,10 +2284,17 @@ export default class SheprdSidebar extends View {
     const chiefAt = new Map([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => [r.id, placeOf(r)]));
     for (const r of [...rows, ...ghosts]) r.chief = r.highlighted ? null : chiefOfRow(r);
     const groupOf = (r) => (!r.highlighted && chiefAt.has(r.chief) ? chiefAt.get(r.chief) : placeOf(r));
-    // The labels each live agent should carry: what the document says, once it
-    // places the agent (stamped by stampLabels, every 10 s).
-    this.labelWant = new Map(rows.filter((r) => basePlace(r)).map((r) => [r.a.address, {
-      "sheprd.project": basePlace(r), "sheprd.chief": !r.highlighted && chiefIds.has(team[r.id]) ? team[r.id] : "", "sheprd.view": me }]));
+    // The labels each live agent should carry: where it is shown (document,
+    // team or labels), stamped every 10 s. Nothing is cleared here: a project
+    // or chief not seen this render (renamed, offline, closed) keeps its label;
+    // only a move, leaving a team or unmarking a chief clears one, at once.
+    this.labelWant = new Map(rows.map((r) => {
+      const want = {};
+      if (groupOf(r)) want["sheprd.project"] = groupOf(r);
+      if (r.chief && chiefIds.has(r.chief)) want["sheprd.chief"] = r.chief;
+      return [r.a.address, want];
+    }).filter(([, w]) => Object.keys(w).length));
+    this.rowChief = new Map([...rows, ...ghosts].filter((r) => r.chief && chiefIds.has(r.chief)).map((r) => [r.a.address, r.chief]));
     // The chiefs, for the menu's "Into a chief's team" list.
     this.chiefList = [...rows, ...ghosts].filter((r) => r.highlighted)
       .map((r) => ({ address: r.a.address, id: r.id, label: `${r.name || r.a.space_name || r.a.tab_name || r.a.address}${placeOf(r) ? ` · ${placeOf(r)}` : ""}` }));
@@ -2440,9 +2470,9 @@ export default class SheprdSidebar extends View {
           const joinIds = addresses.filter((k) => !this.chiefAddresses?.has(k)).map((k) => this.idOf?.get(k) ?? k);
           // A chief's menu has no chiefs to join; the others list every other chief.
           const chiefs = r.highlighted && addresses.length === 1 ? [] : (this.chiefList ?? []).filter((c) => !addresses.includes(c.address));
-          const member = ids.some((k) => teamMap(marks())[k]);
+          const member = ids.some((k) => teamMap(marks())[k]) || addresses.some((k) => this.rowChief?.has(k));
           const extra = (chiefs.length ? chiefs.length + 1 : 0) + (member ? 1 : 0);
-          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length + extra), props: { menu: { address: a.address, addresses, ids, joinIds, chiefs, extra, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
+          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length + extra), props: { menu: { address: a.address, addresses, ids, joinIds, chiefs, member, extra, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
         });
       // Hovered or marked: the mark toggle (★) in place of the age.
       const age = r.marked || this.hovered === a.address
