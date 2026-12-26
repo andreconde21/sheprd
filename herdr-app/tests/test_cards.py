@@ -1425,6 +1425,86 @@ console.log(JSON.stringify(renders));"""
         self.assertEqual(self.run_js("(n) => (n === 0 ? 5 : 0)"), 2)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's teams block")
+class TeamTests(unittest.TestCase):
+    """Chiefs with their own teams: an agent is in a team only when put there."""
+
+    def run_js(self, body):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        block = source.split("// teams:begin", 1)[1].split("// teams:end", 1)[0].split("\n", 1)[1]
+        result = subprocess.run(["node", "-e", block + "\nconsole.log(JSON.stringify((() => {" + body + "})()));"],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_an_agent_is_named_by_its_hc_name_when_it_has_one(self):
+        self.assertEqual(self.run_js('return [agentId("t7", "lf-chief"), agentId("dev/t7", "lf-chief"), agentId("t7", undefined)];'),
+                         ["local/lf-chief", "dev/lf-chief", "t7"])
+
+    def test_two_chiefs_in_a_project_each_keep_their_own_team(self):
+        out = self.run_js("""
+const r = (id, chief = false) => ({ id, a: { address: id }, chief });
+const rows = [r("c1", true), r("x"), r("m1"), r("c2", true), r("m2"), r("m3")];
+const lay = teamLayout(rows, { m1: "c1", m2: "c2", m3: "c2", gone: "c1" }, (x) => x.chief);
+return lay.map((e) => [e.row.id, e.team && e.team.map((m) => m.id)]);""")
+        # x is in no team: a plain row, in its place; nobody is assumed to be a chief's.
+        self.assertEqual(out, [["c1", ["m1"]], ["x", None], ["c2", ["m2", "m3"]]])
+
+    def test_a_member_whose_chief_is_not_shown_stays_a_plain_row(self):
+        out = self.run_js("""
+const rows = [{ id: "m1", a: {} }];
+return teamLayout(rows, { m1: "c1" }, () => false).map((e) => e.row.id);""")
+        self.assertEqual(out, ["m1"])
+
+    def test_joining_leaving_and_unmarking(self):
+        out = self.run_js("""
+let m = { highlighted: [], team: {} };
+m = chiefToggled(m, "local/c1", "t1");
+m = chiefToggled(m, "local/c2", "t2");
+m = teamJoined(m, "local/c1", ["a", "b", "local/c2", "local/c1"]);
+const joined = m.team;
+m = teamJoined(m, "local/c2", ["b"]);
+const moved = m.team;
+m = teamLeft(m, ["a"]);
+const left = m.team;
+m = chiefToggled(m, "local/c2", "t2");
+return { joined, moved, left, after: m };""")
+        # A chief never joins a team; one agent is in one team at most.
+        self.assertEqual(out["joined"], {"a": "local/c1", "b": "local/c1"})
+        self.assertEqual(out["moved"], {"a": "local/c1", "b": "local/c2"})
+        self.assertEqual(out["left"], {"b": "local/c2"})
+        # Unmarking a chief lets its team go back to their own places.
+        self.assertEqual(out["after"], {"highlighted": ["local/c1"], "team": {}})
+
+    def test_a_member_marked_as_chief_leaves_its_team(self):
+        out = self.run_js("""
+let m = { highlighted: ["c1"], team: { a: "c1" } };
+return chiefToggled(m, "a");""")
+        self.assertEqual(out, {"highlighted": ["c1", "a"], "team": {}})
+
+    def test_a_chief_marked_by_address_before_is_still_unmarked(self):
+        out = self.run_js("""
+return chiefToggled({ highlighted: ["t1"], team: { a: "t1" } }, "local/c1", "t1");""")
+        self.assertEqual(out, {"highlighted": [], "team": {}})
+
+    def test_a_resumed_agent_keeps_its_mark_and_team(self):
+        out = self.run_js("""
+return teamRenamed({ highlighted: ["t1"], team: { t5: "t1", t6: "t1" } }, "t5", "t9");""")
+        self.assertEqual(out, {"highlighted": ["t1"], "team": {"t9": "t1", "t6": "t1"}})
+        out = self.run_js("""
+return teamRenamed({ highlighted: ["t1"], team: { t5: "t1" } }, "t1", "t8");""")
+        self.assertEqual(out, {"highlighted": ["t8"], "team": {"t5": "t8"}})
+
+    def test_the_menu_says_mark_as_chief(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        self.assertIn('chief ? "Unmark chief" : "Mark as chief"', source)
+        self.assertNotIn('"Highlight"', source)
+        # The old fold put every other agent of the project under its chiefs.
+        self.assertNotIn("g.rows.filter((r) => !r.highlighted)", source)
+
+
 @unittest.skipUnless(shutil.which("node"), "node is needed to run the sidebar's groups block")
 class GroupTests(unittest.TestCase):
     """Each project draws in its own view, again only when what it shows changes."""
