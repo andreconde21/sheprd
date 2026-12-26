@@ -26,20 +26,68 @@ const FILTERS = [
 ];
 const CARDS_EVERY_MS = 5000;
 
-const EMPTY_VIEW = { projects: [], hidden: [], filter: "all", active_only: false, other_collapsed: false, density: "detailed", machine_tags: {}, marks: { unread: [], kept: [], dismissed: [], marked: [], highlighted: [] } };
+const EMPTY_VIEW = { projects: [], hidden: [], filter: "all", active_only: false, other_collapsed: false, density: "detailed", machine_tags: {}, marks: { unread: [], kept: [], dismissed: [], marked: [], highlighted: [], team: {} } };
 const view = () => ({ ...EMPTY_VIEW, .../** @type {object} */ (shared("sheprd.view") ?? {}) });
-const marks = (v = view()) => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], ...(v.marks ?? {}) });
+const marks = (v = view()) => ({ unread: [], kept: [], dismissed: [], marked: [], highlighted: [], team: {}, ...(v.marks ?? {}) });
 
 // A ticket-like card id (HZ-018, CAL-1189); "session" and other made-up ids are not.
 const TICKET = /^[A-Z][A-Z0-9]{1,5}-\d+$/;
 // The card reader lives in the panel mod (props { reader: { id } }).
 const openReader = (id) => openOverlay({ mod: "sheprd-panel", kind: "dialog", width: 680, height: 620, props: { reader: { id } } });
 
-// Highlighted: only a look (a coloured bar and tint on the row), to tell some
-// agents apart at a glance, e.g. chiefs of staff. No filter, no sorting.
+// Chiefs (marks.highlighted, its name kept in the document): a coloured bar
+// and tint on the row, and each chief's own team (marks.team: member → chief)
+// folded under it. An agent is in a team only when put there.
 const HIGHLIGHT = "#a78bfa";
-function toggleHighlight(address) {
-  saveMarks((x) => ({ ...x, highlighted: x.highlighted.includes(address) ? x.highlighted.filter((k) => k !== address) : [...x.highlighted, address] }));
+// teams:begin
+// Chiefs and teams name an agent by `machine/hc name` when it has one (as
+// space placements do), so a team survives a relaunch in a new terminal;
+// else by its address. Chiefs marked before this are addresses: still read.
+const agentId = (address, name) => (name ? `${address.includes("/") ? address.slice(0, address.indexOf("/")) : "local"}/${name}` : address);
+const teamMap = (m) => (m.team && typeof m.team === "object" ? m.team : {});
+// Marked as chief, or no longer: a new chief leaves the team it was in; an
+// unmarked one lets its team go back to their own places.
+function chiefToggled(m, id, address = id) {
+  const team = { ...teamMap(m) };
+  if (m.highlighted.includes(id) || m.highlighted.includes(address)) {
+    for (const k of Object.keys(team)) if (team[k] === id || team[k] === address) delete team[k];
+    return { ...m, highlighted: m.highlighted.filter((k) => k !== id && k !== address), team };
+  }
+  delete team[id];
+  delete team[address];
+  return { ...m, highlighted: [...m.highlighted, id], team };
+}
+// Into [chief]'s team: chiefs (and the chief itself) stay out.
+function teamJoined(m, chief, ids) {
+  const team = { ...teamMap(m) };
+  for (const a of ids) if (a !== chief && !m.highlighted.includes(a)) team[a] = chief;
+  return { ...m, team };
+}
+function teamLeft(m, ids) {
+  const team = { ...teamMap(m) };
+  for (const a of ids) delete team[a];
+  return { ...m, team };
+}
+// A resumed agent in a new terminal keeps its chief mark and its team (when
+// they name it by address).
+function teamRenamed(m, old, fresh) {
+  const team = {};
+  for (const [k, c] of Object.entries(teamMap(m))) team[k === old ? fresh : k] = c === old ? fresh : c;
+  return { ...m, highlighted: m.highlighted.map((k) => (k === old ? fresh : k)), team };
+}
+// A group's rows laid out: each chief followed by its team (members in the
+// rows' order), every other row in its place. A member whose chief is not in
+// [rows] (filtered out) stays a plain row. Rows carry `id` (agentId).
+function teamLayout(rows, team, isChief) {
+  const here = new Set(rows.filter((r) => isChief(r)).map((r) => r.id));
+  const chiefOf = (r) => (isChief(r) ? null : here.has(team[r.id]) ? team[r.id] : null);
+  const members = new Map([...here].map((c) => [c, []]));
+  for (const r of rows) if (chiefOf(r)) members.get(chiefOf(r)).push(r);
+  return rows.filter((r) => !chiefOf(r)).map((r) => ({ row: r, team: here.has(r.id) ? members.get(r.id) : null }));
+}
+// teams:end
+function toggleChief(id, address) {
+  saveMarks((x) => chiefToggled(x, id, address));
 }
 
 // Marked: the user's own flag on an agent, for the Marked filter. Separate
@@ -101,6 +149,20 @@ const liveIds = () => ({ ids: new Set(spaces().map((s) => s.id)), ready: new Set
 function moveSpace(space, name) {
   if (!space) return;
   saveView({ projects: placed(view().projects, space, name, agentKeysIn(space), liveIds()) });
+}
+
+// Agents onto project [name] (null: Other), from a drag or the menu: they
+// leave their teams, and each one's space joins the project.
+function moveAgents(addresses, name) {
+  saveMarks((x) => teamLeft(x, idsOf(addresses)));
+  const ids = new Set(agents().filter((a) => addresses.includes(a.address)).map((a) => a.space));
+  for (const s of spaces()) if (ids.has(s.id)) moveSpace(s, name);
+}
+
+// Live agents' ids (agentId) for [addresses], and the addresses themselves.
+function idsOf(addresses) {
+  const names = hcNames();
+  return [...new Set(addresses.flatMap((k) => [k, agentId(k, names.get(k))]))];
 }
 
 // The 30 s relink, with this machine's facts.
@@ -318,7 +380,8 @@ function relink() {
 // The agent menu's height: room for every project (28 px a line, plus mark,
 // read, hide, the divider, the label, Other and New project), capped so a long
 // list scrolls instead of leaving the window.
-const MENU_FIXED = 7 * 28 + 9 + 22 + 10; // new, copy, mark, highlight, read, hide, offload (Claude) or close (others), divider, label, padding
+const MENU_FIXED = 7 * 28 + 9 + 22 + 10; // new, copy, mark, chief, read, hide, offload (Claude) or close (others), divider, label, padding
+const MENU_MULTI = 22 + 2 * 28 + 9 + 10; // label, leave, clear, divider, padding
 const menuHeight = (projects) => Math.min(MENU_FIXED + 28 * (projects + 3), 560);
 
 // Where a new tab or space can go for a project (null: Other): a tab in each of
@@ -792,7 +855,7 @@ function resumeOffloaded(row) {
     if (out.resumed && !out.in_place) {
       // A new terminal: it takes the old one's place in its project's order, its tab name and project.
       const fresh = row.machine === "local" ? out.resumed : `${row.machine}/${out.resumed}`;
-      saveView({ projects: view().projects.map((x) => (x.order?.includes(address) ? { ...x, order: x.order.map((k) => (k === address ? fresh : k)) } : x)) });
+      saveView({ projects: view().projects.map((x) => (x.order?.includes(address) ? { ...x, order: x.order.map((k) => (k === address ? fresh : k)) } : x)), marks: teamRenamed(marks(), address, fresh) });
       const back = /** @type {any[]} */ (shared("sheprd.back") ?? []);
       setShared("sheprd.back", [...back, { address: fresh, tab: row.rec.offload?.tab_name ?? null, project: row.rec.offload?.project ?? null, at: Date.now() }]);
     }
@@ -967,6 +1030,7 @@ export default class SheprdSidebar extends View {
     if (p.menu) return;
     sidebarMain = this;
     this.groups = new Map();
+    this.selected = new Set(); // rows picked with ctrl-click (cmd on macOS), by address
     cx.timer.every(GROUP_TICK_MS, (cx) => this.syncGroups(cx));
     this.folded = new Set();
     this.showHidden = localStorage.getItem("showHidden") === "1";
@@ -1620,7 +1684,8 @@ export default class SheprdSidebar extends View {
     const item = (id, label, action, dim = false) => h_flex().id(id).h(28).px(8).rounded(6).items_center()
       .text_color(dim ? t.muted : t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
       .on_click(() => { closeOverlay(p.overlay); action(); }).child(label);
-    const moveTo = (name) => moveSpace(space, name);
+    // Moved to a project: out of its team too, as a drag does.
+    const moveTo = (name) => moveAgents([address], name);
     if (p.menu.project !== undefined) {
       const name = p.menu.project;
       const other = name === null;
@@ -1661,13 +1726,42 @@ export default class SheprdSidebar extends View {
       return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
         .child(item("m-unhide", "Unhide this space", unhide));
     }
+    // Chiefs and teams go by id (agentId); the opener sent each address's.
+    const addresses = p.menu.addresses ?? [address];
+    const ids = p.menu.ids ?? addresses;
+    const myId = ids[0] ?? address;
+    const team = teamMap(m);
+    const chief = m.highlighted.includes(myId) || m.highlighted.includes(address);
+    const member = ids.some((k) => team[k]);
+    const chiefs = p.menu.chiefs ?? [];
+    const extra = p.menu.extra ?? 0;
+    const label = (id, text) => div().id(id).px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(text);
+    // A menu from a selection: what can be done to all of them at once.
+    const cleared = () => setShared("sheprd.selected.cleared", Date.now());
+    const chiefItems = chiefs.length
+      ? [label("m-cl", addresses.length > 1 ? `Put ${addresses.length} agents in a chief's team` : "Put in a chief's team"),
+        ...chiefs.map((c, i) => item(`m-c${i}`, c.label, () => { saveMarks((x) => teamJoined(x, c.id, p.menu.joinIds ?? ids)); cleared(); }))]
+      : [];
+    if (addresses.length > 1) {
+      return v_flex().size_full().p(5).bg(t.popover).text_size(12.8)
+        .child(label("m-sel", `${addresses.length} agents selected`))
+        .when(member, (el) => el.child(item("m-leave", "Leave their chiefs' teams", () => { saveMarks((x) => teamLeft(x, ids)); cleared(); })))
+        .child(item("m-clear", "Clear the selection", cleared, true))
+        .child(div().pt(4).pb(4).child(div().h(1).bg(t.border)))
+        .child(v_flex().id("m-projects").h(menuHeight(projects.length + extra) - MENU_MULTI).flex_none().overflow_y_scrollbar()
+          .children(chiefItems)
+          .child(label("m-pl", `Move ${addresses.length} agents to`))
+          .children(projects.map((x, i) => item(`m-p${i}`, x.name, () => { moveAgents(addresses, x.name); cleared(); })))
+          .child(item("m-other", "Other", () => { moveAgents(addresses, null); cleared(); }, true)));
+    }
     // Mark, read and hide first, so they never scroll away; the projects
     // scroll when the window is too short for all of them.
     return v_flex().size_full().p(5).bg(t.popover).text_size(12.8)
       .child(item("m-new", "New tab or space here…", () => openNew(space ? projectOf(space, projects)?.name ?? null : null, space?.id ?? null)))
       .child(item("m-copy", `Copy address ${pingAddress(address)}`, () => copyAddress(address)))
       .child(item("m-mark", marked ? "Unmark" : "Mark", () => toggleMarked(address)))
-      .child(item("m-hl", m.highlighted.includes(address) ? "Remove highlight" : "Highlight", () => toggleHighlight(address)))
+      .child(item("m-hl", chief ? "Unmark chief" : "Mark as chief", () => toggleChief(myId, address)))
+      .when(member, (el) => el.child(item("m-leave", "Leave its chief's team", () => saveMarks((x) => teamLeft(x, ids)))))
       // Read: out of Needs you until its next change. Unread: in it until opened.
       .child(p.menu.needs
         ? item("m-read", "Mark read", () => saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== address), dismissed: [...x.dismissed.filter((d) => !d.startsWith(`${address}@`)), `${address}@${seq}`].slice(-200) })))
@@ -1683,7 +1777,8 @@ export default class SheprdSidebar extends View {
       .child(div().pt(4).pb(4).child(div().h(1).bg(t.border)))
       .child(div().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(`Move ${key} to`))
       // An explicit height: a flex_1 list inside the popup collapsed to nothing.
-      .child(v_flex().id("m-projects").h(menuHeight(projects.length) - MENU_FIXED).flex_none().overflow_y_scrollbar()
+      .child(v_flex().id("m-projects").h(menuHeight(projects.length + extra) - MENU_FIXED - (member ? 28 : 0)).flex_none().overflow_y_scrollbar()
+        .when(!chief, (el) => el.children(chiefItems))
         .children(projects.map((x, i) => item(`m-p${i}`, x.name, () => moveTo(x.name))))
         .child(item("m-other", "Other", () => moveTo(null), true))
         .child(item("m-new", "New project…", () => openOverlay({ mod: "sheprd-sidebar", kind: "dialog", width: 360, height: 190, props: { newProject: { key, space: p.menu.space } } }))));
@@ -1691,51 +1786,67 @@ export default class SheprdSidebar extends View {
 
   // ---- chiefs of staff ---------------------------------------------------------
 
-  // A project with highlighted agents (its chiefs of staff) and others: the
-  // chiefs, then one line for the rest ("6 agents · 2 need you"), which opens
-  // them below, indented. Open teams are remembered on this computer.
+  // Each chief, then one line for its team ("6 agents · 2 need you"), which
+  // opens all of them below it, indented. Folded, a filtered view still shows
+  // the members in its filter (a marked member in Marked, one that needs you
+  // in Needs you); All shows none. Being a chief marks nobody: a member is
+  // marked or not on its own. Agents in no team keep their own place. Open
+  // teams are remembered per chief on this computer.
   teamRows(t, g, row) {
-    const chiefs = g.other ? [] : g.rows.filter((r) => r.highlighted);
-    if (!chiefs.length || chiefs.length === g.rows.length) return g.rows.map(row).filter(Boolean);
+    const team = teamMap(marks());
+    const layout = teamLayout(g.rows, team, (r) => r.highlighted);
+    if (!layout.some((x) => x.team?.length)) return g.rows.map(row).filter(Boolean);
+    const opened = this.openTeams();
+    const filtered = view().filter !== "all";
+    const out = [];
+    for (const { row: chief, team: members } of layout) {
+      out.push(row(chief));
+      if (!members?.length) continue;
+      const key = chief.id;
+      const open = opened.has(key);
+      const needs = members.filter((r) => r.needs).length;
+      const live = members.filter((r) => !r.offloaded && !r.closed).length;
+      const off = members.filter((r) => r.offloaded).length;
+      const gone = members.filter((r) => r.closed).length;
+      // "3 agents · 1 offloaded · 2 closed": the counts that are there.
+      const what = [live || !(off + gone) ? `${live} agent${live === 1 ? "" : "s"}` : null, off ? `${off} offloaded` : null, gone ? `${gone} closed` : null].filter(Boolean).join(" · ");
+      const top = members.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
+      out.push(h_flex().id(`tm-${key}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
+        .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(open ? "Fold the team under its chief" : "Show the whole team")
+        .on_click((_e, cx) => {
+          const now = this.openTeams();
+          now.has(key) ? now.delete(key) : now.add(key);
+          try {
+            localStorage.setItem("chiefs.open", JSON.stringify([...now]));
+          } catch {
+            // not remembered
+          }
+          cx.notify();
+        })
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10).flex_none())
+        .child(div().flex_none().child(what))
+        .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
+        .child(div().flex_1())
+        .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0))));
+      for (const r of open ? members : filtered ? members.filter((x) => !x.outside) : []) {
+        const el = row(r);
+        if (el) out.push(v_flex().w_full().flex_none().pl(12).child(el));
+      }
+    }
+    return out.filter(Boolean);
+  }
+
+  // The chiefs whose team is open, read once from this computer.
+  openTeams() {
     if (!this.teamOpen) {
       try {
-        this.teamOpen = new Set(JSON.parse(localStorage.getItem("teams.open") ?? "[]"));
+        this.teamOpen = new Set(JSON.parse(localStorage.getItem("chiefs.open") ?? "[]"));
       } catch {
         this.teamOpen = new Set();
       }
     }
-    const name = g.project.name;
-    const team = g.rows.filter((r) => !r.highlighted);
-    const open = this.teamOpen.has(name);
-    const needs = team.filter((r) => r.needs).length;
-    const live = team.filter((r) => !r.offloaded && !r.closed).length;
-    const off = team.filter((r) => r.offloaded).length;
-    const gone = team.filter((r) => r.closed).length;
-    // "3 agents · 1 offloaded · 2 closed": the counts that are there.
-    const what = [live || !(off + gone) ? `${live} agent${live === 1 ? "" : "s"}` : null, off ? `${off} offloaded` : null, gone ? `${gone} closed` : null].filter(Boolean).join(" · ");
-    const top = team.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
-    const line = h_flex().id(`tm-${name}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
-      .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(open ? "Fold the team under its chief of staff" : "Show the team")
-      .on_click((_e, cx) => {
-        open ? this.teamOpen.delete(name) : this.teamOpen.add(name);
-        try {
-          localStorage.setItem("teams.open", JSON.stringify([...this.teamOpen]));
-        } catch {
-          // not remembered
-        }
-        cx.notify();
-      })
-      .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10).flex_none())
-      .child(div().flex_none().child(what))
-      .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
-      .child(div().flex_1())
-      .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0)));
-    const teamRow = (r) => {
-      const el = row(r);
-      return el && v_flex().w_full().flex_none().pl(12).child(el);
-    };
-    return [...chiefs.map(row), line, ...(open ? team.map(teamRow) : [])].filter(Boolean);
+    return this.teamOpen;
   }
 
   // ---- dragging a project or an agent -------------------------------------
@@ -1762,6 +1873,9 @@ export default class SheprdSidebar extends View {
         if (!x.moved && Math.abs(e.position.y - x.y) < 5) return;
         const was = x.moved ? x.over : undefined;
         x.moved = true;
+        // Into another project: the row it was over (a chief, say) is left behind.
+        // (A row of this project, entered on this same move, is kept.)
+        if (was !== name && (this.shownInOf?.get(x.overRow) ?? null) !== name) x.overRow = null;
         x.over = name;
         if (was !== name) cx.notify();
       })
@@ -1774,8 +1888,15 @@ export default class SheprdSidebar extends View {
     if (!d?.moved) return;
     this.droppedAt = Date.now();
     if (d.space !== undefined) {
-      if (d.over !== undefined && d.over !== d.from) moveSpace(spaces().find((s) => s.id === d.space), d.over);
-      else if (this.reorderLine(d.overRow, d) !== 0) this.reorderAgent(d);
+      const addresses = d.addresses ?? [d.address];
+      const elsewhere = addresses.some((k) => {
+        const at = this.shownInOf?.get(k); // null: Other
+        return (at === undefined ? d.from : at) !== d.over;
+      });
+      if (this.dropsOnChief(d.overRow, d)) saveMarks((x) => teamJoined(x, this.idOf.get(d.overRow), addresses.filter((k) => !this.chiefAddresses.has(k)).map((k) => this.idOf.get(k) ?? k)));
+      else if (d.over !== undefined && elsewhere) moveAgents(addresses, d.over);
+      else if (addresses.length === 1 && this.reorderLine(d.overRow, d) !== 0) this.reorderAgent(d);
+      if (addresses.length > 1) this.selected.clear();
     } else {
       const order = this.shownOrder ?? [];
       if (d.over && d.over !== d.name) moveProject(d.name, d.over, order.indexOf(d.over) > order.indexOf(d.name));
@@ -1787,11 +1908,21 @@ export default class SheprdSidebar extends View {
   // 1 below it, 0 not a reorder (another project, itself, Other, Needs you).
   reorderLine(address, d = this.drag?.moved ? this.drag : null) {
     if (!d || d.space === undefined || !address || d.overRow !== address || address === d.address) return 0;
+    if ((d.addresses ?? []).length > 1 || this.dropsOnChief(address, d)) return 0;
     if (d.from === null || d.over !== d.from || !this.agentOrderOf?.()) return 0;
     const shown = this.shownAgents?.get(d.from) ?? [];
     const to = shown.indexOf(address), from = shown.indexOf(d.address);
     if (to < 0) return 0;
     return from >= 0 && to > from ? 1 : -1;
+  }
+
+  // Dragged agents over chief [address]: they join its team on release (not
+  // when only chiefs are dragged: a chief is never in a team).
+  dropsOnChief(address, d = this.drag?.moved ? this.drag : null) {
+    if (!d || d.space === undefined || !address || d.overRow !== address) return false;
+    const chiefs = this.chiefAddresses ?? new Set();
+    if (!chiefs.has(address) || (this.shownInOf?.get(address) ?? null) !== d.over) return false;
+    return (d.addresses ?? [d.address]).some((k) => k !== address && !chiefs.has(k));
   }
 
   // Saves the project's agent order with the dragged agent next to the row it
@@ -1983,6 +2114,8 @@ export default class SheprdSidebar extends View {
     // (every 5 s), not here: terminals() took up to 6 ms of a loaded render.
     this.hcNames ??= hcNames();
     const hcName = this.hcNames;
+    const chiefSet = new Set(m.highlighted);
+    const isChief = (address, name) => chiefSet.has(agentId(address, name)) || chiefSet.has(address);
     const everyRow = all
       .map((a) => {
         const space = spaceById.get(a.space);
@@ -1993,7 +2126,7 @@ export default class SheprdSidebar extends View {
         // The circle follows read state: a finished agent marked read shows
         // idle, an idle one marked unread shows finished.
         const dot = a.status === "done" && isDismissed ? "idle" : a.status === "idle" && m.unread.includes(a.address) ? "done" : a.status;
-        return { a, space, dot, key: spaceKey(space), questions, needs, summary: c?.summary, ticket: c?.ticket ?? null, name: hcName.get(a.address), marked: m.marked.includes(a.address), highlighted: m.highlighted.includes(a.address), rank: needs ? Math.max(RANK[a.status] ?? 0, 3) : RANK[a.status] ?? 0 };
+        return { a, space, dot, key: spaceKey(space), questions, needs, summary: c?.summary, ticket: c?.ticket ?? null, name: hcName.get(a.address), id: agentId(a.address, hcName.get(a.address)), marked: m.marked.includes(a.address), highlighted: isChief(a.address, hcName.get(a.address)), rank: needs ? Math.max(RANK[a.status] ?? 0, 3) : RANK[a.status] ?? 0 };
       });
     const hiddenBySpace = new Map();
     const hiddenSpace = (space) => {
@@ -2008,13 +2141,13 @@ export default class SheprdSidebar extends View {
     const ghosts = ghostAgents(shared("sheprd.offloaded"), liveAddresses).map((a) => {
       const space = spaceById.get(a.space);
       const c = cards.info.get(a.address);
-      return { a, space, dot: "offloaded", key: spaceKey(space), questions: 0, needs: false, summary: c?.summary, ticket: c?.ticket ?? null, name: a.offloaded.rec.name, marked: m.marked.includes(a.address), highlighted: m.highlighted.includes(a.address), rank: -1, offloaded: a.offloaded };
+      return { a, space, dot: "offloaded", key: spaceKey(space), questions: 0, needs: false, summary: c?.summary, ticket: c?.ticket ?? null, name: a.offloaded.rec.name, id: agentId(a.address, a.offloaded.rec.name), marked: m.marked.includes(a.address), highlighted: isChief(a.address, a.offloaded.rec.name), rank: -1, offloaded: a.offloaded };
     }).filter((r) => !hiddenSpace(r.space));
     const taken = new Set([...liveAddresses, ...ghosts.map((r) => r.a.address)]);
     for (const a of closedAgents(crows, taken)) {
       const space = a.space ? spaceById.get(a.space) : null;
       if (hiddenSpace(space)) continue;
-      ghosts.push({ a, space, dot: "closed", key: spaceKey(space), questions: 0, needs: false, summary: null, ticket: null, name: closedName(a.closed.rec), marked: m.marked.includes(a.address), highlighted: false, rank: -1, closed: a.closed });
+      ghosts.push({ a, space, dot: "closed", key: spaceKey(space), questions: 0, needs: false, summary: null, ticket: null, name: closedName(a.closed.rec), id: agentId(a.address, a.closed.rec.name), marked: m.marked.includes(a.address), highlighted: isChief(a.address, a.closed.rec.name), rank: -1, closed: a.closed });
     }
 
     const counts = {
@@ -2051,10 +2184,32 @@ export default class SheprdSidebar extends View {
       const at = new Map((g.project.order ?? []).map((k, i) => [k, i]));
       return (x, y) => (at.get(x.a.address) ?? 1e9) - (at.get(y.a.address) ?? 1e9) || fixed(x, y);
     };
+    // A team member sits in its chief's project, wherever its own space is.
+    const team = teamMap(m);
+    const placeOf = (r) => projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project ?? r.closed?.project;
+    const chiefAt = new Map([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => [r.id, placeOf(r)]));
+    const groupOf = (r) => (!r.highlighted && chiefAt.has(team[r.id]) ? chiefAt.get(team[r.id]) : placeOf(r));
+    // The chiefs, for the menu's "Into a chief's team" list.
+    this.chiefList = [...rows, ...ghosts].filter((r) => r.highlighted)
+      .map((r) => ({ address: r.a.address, id: r.id, label: `${r.name || r.a.space_name || r.a.tab_name || r.a.address}${placeOf(r) ? ` · ${placeOf(r)}` : ""}` }));
+    // The selection: live agents only, emptied after a menu acted on it.
+    const cleared = /** @type {number} */ (shared("sheprd.selected.cleared") ?? 0);
+    if (cleared > (this.clearedAt ?? 0)) {
+      this.clearedAt = cleared;
+      this.selected.clear();
+    }
+    for (const k of this.selected) if (!liveAddresses.has(k)) this.selected.delete(k);
+    // Live and offloaded agents' ids and chiefs, by address, for drops and the menu.
+    this.idOf = new Map([...rows, ...ghosts].map((r) => [r.a.address, r.id]));
+    this.chiefAddresses = new Set([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => r.a.address));
     const grouped = (source, sort) => {
       const groups = new Map(order.map((x) => [x.name, { project: x, rows: [] }]));
       const other = { project: { name: "Other", collapsed: v.other_collapsed }, rows: [], other: true };
-      for (const r of source) (groups.get(projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project ?? r.closed?.project)?.rows ?? other.rows).push(r);
+      for (const r of source) {
+        const g = groups.get(groupOf(r)) ?? other;
+        r.shownIn = g.other ? null : g.project.name;
+        g.rows.push(r);
+      }
       const out = [...groups.values(), other].filter((g) => g.rows.length > 0);
       for (const g of out) g.rows.sort(sort === fixed ? ordered(g) : sort);
       return out;
@@ -2066,8 +2221,20 @@ export default class SheprdSidebar extends View {
       this.groupSigs = null;
       return rail;
     }
-    const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
+    // A shown chief's whole team is behind its fold, filter or not: members
+    // outside the filter (not marked, in Marked) show only when it is open.
+    const inView = new Set(shown);
+    const chiefsShown = new Set(shown.filter((r) => r.highlighted).map((r) => r.id));
+    const withTeams = [...shown];
+    for (const r of [...rows, ...ghosts]) {
+      if (inView.has(r) || r.highlighted || !chiefsShown.has(team[r.id])) continue;
+      r.outside = true;
+      withTeams.push(r);
+    }
+    const list = grouped(withTeams, v.filter === "needs-you" ? urgent : fixed);
     this.shownOrder = list.filter((g) => !g.other).map((g) => g.project.name);
+    // The project each row is shown in (null: Other), for drops.
+    this.shownInOf = new Map(list.flatMap((g) => g.rows.map((r) => [r.a.address, g.other ? null : g.project.name])));
     // Every agent of each project in its order, filter or not, for a drop to
     // place the dragged one among all of them. Needs you sorts by urgency, so
     // agents are not reordered there.
@@ -2153,9 +2320,15 @@ export default class SheprdSidebar extends View {
         // Press and drag onto another project: the agent's space joins it
         // (like right-click > Move to). The click that ends a drag does nothing.
         .on_mouse_down("left", (e) => {
-          if (r.space) this.drag = { space: r.space.id, address: a.address, from: projectOf(r.space, view().projects)?.name ?? null, y: e.position.y, moved: false, over: undefined, overRow: null };
+          // A selected row drags the whole selection with it.
+          const addresses = this.selected.has(a.address) ? [...this.selected] : [a.address];
+          if (r.space) this.drag = { space: r.space.id, address: a.address, addresses, from: r.shownIn ?? null, y: e.position.y, moved: false, over: undefined, overRow: null };
         })
-        .when(Boolean(this.drag?.moved && r.space && this.drag.space === r.space.id), (el) => el.opacity(0.5))
+        .when(Boolean(this.drag?.moved && (this.drag.addresses ?? []).includes(a.address)), (el) => el.opacity(0.5))
+        // Selected (ctrl-click): an outline, so a drag or the menu acts on all of them.
+        .when(this.selected.has(a.address), (el) => el.border_1().border_color(t.accent ?? t.solid).when(!a.focused, (x) => x.bg(t.hover)))
+        // A chief under dragged agents: they join its team on release.
+        .when(this.dropsOnChief(a.address), (el) => el.border_1().border_color(HIGHLIGHT).bg(HIGHLIGHT + "33"))
         // Being closed (saving its notes first): dimmed until it is gone.
         .when(closing.has(a.address), (el) => el.opacity(0.45))
         // Another agent of the same project under a dragged agent: it goes
@@ -2167,16 +2340,33 @@ export default class SheprdSidebar extends View {
           cx.notify();
         })
         .when(this.reorderLine(a.address) !== 0, (el) => (this.reorderLine(a.address) < 0 ? el.border_t_2() : el.border_b_2()).border_color(t.solid))
-        .on_click((e) => {
+        .on_click((e, cx) => {
           if (this.drag?.moved || Date.now() - (this.droppedAt ?? 0) < 400) return;
+          if (e.modifiers.control || e.modifiers.platform) {
+            this.selected.has(a.address) ? this.selected.delete(a.address) : this.selected.add(a.address);
+            return cx.notify();
+          }
           if (e.modifiers.shift) return copyAddress(a.address);
+          if (this.selected.size) {
+            this.selected.clear();
+            cx.notify();
+          }
           if (view().filter === "needs-you" && !r.held) this.held = { address: a.address, ...placed(r) };
           run("pane.focus", { pane: a.pane });
           if (marks().unread.includes(a.address)) saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== a.address) }));
         })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
-          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length), props: { menu: { address: a.address, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
+          // On a selected row the menu acts on the whole selection.
+          const addresses = this.selected.has(a.address) && this.selected.size > 1 ? [...this.selected] : [a.address];
+          const ids = addresses.map((k) => this.idOf?.get(k) ?? k);
+          // Chiefs among them never join a team (a chief marked by address included).
+          const joinIds = addresses.filter((k) => !this.chiefAddresses?.has(k)).map((k) => this.idOf?.get(k) ?? k);
+          // A chief's menu has no chiefs to join; the others list every other chief.
+          const chiefs = r.highlighted && addresses.length === 1 ? [] : (this.chiefList ?? []).filter((c) => !addresses.includes(c.address));
+          const member = ids.some((k) => teamMap(marks())[k]);
+          const extra = (chiefs.length ? chiefs.length + 1 : 0) + (member ? 1 : 0);
+          openOverlay({ mod: "sheprd-sidebar", kind: "popup", width: 320, height: menuHeight(view().projects.length + extra), props: { menu: { address: a.address, addresses, ids, joinIds, chiefs, extra, seq: a.seq, key: r.key, space: r.space?.id, needs: r.needs } } });
         });
       // Hovered or marked: the mark toggle (★) in place of the age.
       const age = r.marked || this.hovered === a.address
@@ -2258,7 +2448,8 @@ export default class SheprdSidebar extends View {
 
     // What each group shows, as one string: a group draws again only when it
     // changes (syncGroups). Anything a row or header reads goes in.
-    const ui = JSON.stringify([info, detailed, v.filter, v.machine_tags ?? null, v.other_muted ?? null, t,
+    // Teams, open teams and the selection change rarely: every group redraws.
+    const ui = JSON.stringify([info, detailed, v.filter, v.machine_tags ?? null, v.other_muted ?? null, t, team, [...this.openTeams()], [...this.selected],
       this.drag?.moved ? [this.drag.name ?? null, this.drag.space ?? null, this.drag.from ?? null, this.drag.over ?? null, this.drag.overRow ?? null, this.drag.address ?? null] : null]);
     const minute = Math.floor(now / 60000);
     const rowSig = (r) => {
@@ -2266,7 +2457,7 @@ export default class SheprdSidebar extends View {
       const when = this.changed[a.address]?.at;
       const gone = r.offloaded ? JSON.stringify(r.offloaded) : r.closed ? JSON.stringify([r.closed, closedBusyNow[closedId(r.closed)] ?? null]) : "";
       return [a.address, a.status, a.focused ? 1 : 0, a.seq, a.pane, a.space, a.tab, a.tab_index, a.space_name, a.tab_name, a.title, a.app, a.program?.name,
-        r.dot, r.questions, r.needs ? 1 : 0, r.held ? 1 : 0, r.name, r.summary, r.ticket?.id, r.ticket?.title, r.marked ? 1 : 0, r.highlighted ? 1 : 0,
+        r.dot, r.questions, r.needs ? 1 : 0, r.held ? 1 : 0, r.outside ? 1 : 0, r.name, r.summary, r.ticket?.id, r.ticket?.title, r.marked ? 1 : 0, r.highlighted ? 1 : 0,
         r.space?.id, r.space?.name, closing.has(a.address) ? 1 : 0, when ? duration(now - when) : "", gone, gone ? minute : ""].join("\u0001");
     };
     const sigs = new Map();
@@ -2275,7 +2466,7 @@ export default class SheprdSidebar extends View {
       const key = groupKey(g);
       const hov = g.rows.some((r) => r.a.address === this.hovered) ? this.hovered : "";
       byKey.set(key, g);
-      sigs.set(key, [ui, JSON.stringify(g.project), g.other ? 1 : 0, this.teamOpen?.has(g.project.name) ? 1 : 0, hov,
+      sigs.set(key, [ui, JSON.stringify(g.project), g.other ? 1 : 0, hov,
         hov ? JSON.stringify([this.facts.get(hov) ?? null, this.factsAt.get(hov.includes("/") ? hov.split("/")[0] : "local") ?? null, ((pn) => (pn ? [pn.cwd ?? null, pn.branch ?? null] : null))(panes().find((x) => x.pane === g.rows.find((r) => r.a.address === hov)?.a.pane))]) : "",
         ...g.rows.map(rowSig)].join("\u0002"));
     }

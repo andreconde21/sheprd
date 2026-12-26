@@ -158,8 +158,17 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
 - `machine_tags`: a short tag per machine name, shown instead of the host name.
   A machine without one gets its name's first part, cut to 3 letters when
   longer than 5 (`development-central` → `dev`); this machine gets none.
-- `marks.highlighted`: addresses the user highlighted; only a look (a
-  coloured bar and tint on the row), no filter or order. Missing means none.
+- `marks.highlighted`: the chiefs ("Mark as chief"): a coloured bar and tint on
+  the row, no filter or order. Each entry names an agent as `machine/hc name`
+  (`local` for this machine) when it has an hc name, else by its address;
+  older documents hold addresses only. Missing means none.
+- `marks.team`: `{ member: chief }`, both named as in `marks.highlighted`: the
+  agents the user put in a chief's team. The sidebar draws a member under its
+  chief, in the chief's project, whatever project its own space is in. An
+  agent is in one team at most and a chief is in none; an entry whose chief is
+  no longer marked means nothing. Being a chief is not being `marked`: in a
+  filtered view a shown chief's fold opens its whole team, and folded it still
+  shows the members in that filter. Missing means no teams.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the
@@ -252,8 +261,17 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
 - `machine_tags`: a short tag per machine name, shown instead of the host name.
   A machine without one gets its name's first part, cut to 3 letters when
   longer than 5 (`development-central` → `dev`); this machine gets none.
-- `marks.highlighted`: addresses the user highlighted; only a look (a
-  coloured bar and tint on the row), no filter or order. Missing means none.
+- `marks.highlighted`: the chiefs ("Mark as chief"): a coloured bar and tint on
+  the row, no filter or order. Each entry names an agent as `machine/hc name`
+  (`local` for this machine) when it has an hc name, else by its address;
+  older documents hold addresses only. Missing means none.
+- `marks.team`: `{ member: chief }`, both named as in `marks.highlighted`: the
+  agents the user put in a chief's team. The sidebar draws a member under its
+  chief, in the chief's project, whatever project its own space is in. An
+  agent is in one team at most and a chief is in none; an entry whose chief is
+  no longer marked means nothing. Being a chief is not being `marked`: in a
+  filtered view a shown chief's fold opens its whole team, and folded it still
+  shows the members in that filter. Missing means no teams.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the
