@@ -1498,13 +1498,13 @@ return teamRenamed({ highlighted: ["t1"], team: { t5: "t1" } }, "t1", "t8");""")
 
     def test_a_reopened_agent_keeps_its_project_and_chief_from_its_labels(self):
         out = self.run_js("""
-const L = { "sheprd.view": "fw", "sheprd.project": "Ops", "sheprd.chief": "t38" };
+const L = { "sheprd.fw.project": "Ops", "sheprd.fw.chief": "t38" };
 const rows = [
   { id: "placed", labels: L },                                   // the document places it: that wins
   { id: "reopened", labels: L },                                  // a new space, nothing in the document
-  { id: "other-pc", labels: { ...L, "sheprd.view": "omarchy" } }, // stamped by another sidebar: ignored
-  { id: "gone-project", labels: { ...L, "sheprd.project": "Nope" } },
-  { id: "chief-unmarked", labels: { ...L, "sheprd.chief": "t99" } },
+  { id: "other-pc", labels: { "sheprd.omarchy.project": "Ops" } }, // another computer's keys: ignored
+  { id: "gone-project", labels: { ...L, "sheprd.fw.project": "Nope" } },
+  { id: "chief-unmarked", labels: { ...L, "sheprd.fw.chief": "t99" } },
 ];
 const base = (r) => (r.id === "placed" ? "LF" : null);
 const out = labelPlaces(rows, base, (r) => r.labels, "fw", new Set(["Ops", "LF"]), new Set(["t38"]));
@@ -1526,8 +1526,8 @@ return Object.fromEntries([...out].map(([k, v]) => [k, v.project]));""")
     def test_an_agent_moved_to_other_is_not_pulled_back_by_a_teammate(self):
         out = self.run_js("""
 const rows = [
-  { id: "fin", labels: { "sheprd.team": "ops", "sheprd.view": "fw", "sheprd.project": "Ops", "sheprd.chief": "t38" } },
-  { id: "desk", labels: { "sheprd.team": "ops", "sheprd.view": "fw", "sheprd.project": "" } },
+  { id: "fin", labels: { "sheprd.team": "ops", "sheprd.fw.project": "Ops", "sheprd.fw.chief": "t38" } },
+  { id: "desk", labels: { "sheprd.team": "ops", "sheprd.fw.project": "-" } },
   { id: "new", labels: { "sheprd.team": "ops" } },
 ];
 const out = labelPlaces(rows, () => null, (r) => r.labels, "fw", new Set(["Ops"]), new Set(["t38"]));
@@ -1545,8 +1545,13 @@ return teamLayout(rows, null, (r) => r.c).map((e) => [e.row.id, e.team && e.team
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
             source = handle.read()
         move = source.split("function moveSpace(space, name) {", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('{ "sheprd.project": name ?? "" }', move)
-        self.assertEqual(source.count('setLabels(addresses, { "sheprd.chief": "" })'), 3)
+        # Other is "-": hc drops an empty value, and a missing one lets a teammate pull it back.
+        self.assertIn('{ project: name ?? OTHER_LABEL }', move)
+        self.assertEqual(source.count('setLabels(addresses, { chief: "" })'), 3)
+
+    def test_label_keys_are_per_computer(self):
+        out = self.run_js('return [labelKey(labelHost("andreconde-framework-laptop13"), "project"), labelHost("My.Host")];')
+        self.assertEqual(out, ["sheprd.andreconde-framework-laptop13.project", "my-host"])
 
     def test_the_menu_says_mark_as_chief(self):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
