@@ -1873,7 +1873,8 @@ export default class SheprdSidebar extends View {
         const was = x.moved ? x.over : undefined;
         x.moved = true;
         // Into another project: the row it was over (a chief, say) is left behind.
-        if (was !== name) x.overRow = null;
+        // (A row of this project, entered on this same move, is kept.)
+        if (was !== name && (this.shownInOf?.get(x.overRow) ?? null) !== name) x.overRow = null;
         x.over = name;
         if (was !== name) cx.notify();
       })
@@ -1887,7 +1888,10 @@ export default class SheprdSidebar extends View {
     this.droppedAt = Date.now();
     if (d.space !== undefined) {
       const addresses = d.addresses ?? [d.address];
-      const elsewhere = addresses.some((k) => (this.shownInOf?.get(k) ?? d.from) !== d.over);
+      const elsewhere = addresses.some((k) => {
+        const at = this.shownInOf?.get(k); // null: Other
+        return (at === undefined ? d.from : at) !== d.over;
+      });
       if (this.dropsOnChief(d.overRow, d)) saveMarks((x) => teamJoined(x, this.idOf.get(d.overRow), addresses.filter((k) => !this.chiefAddresses.has(k)).map((k) => this.idOf.get(k) ?? k)));
       else if (d.over !== undefined && elsewhere) moveAgents(addresses, d.over);
       else if (addresses.length === 1 && this.reorderLine(d.overRow, d) !== 0) this.reorderAgent(d);
