@@ -1501,6 +1501,10 @@ return teamRenamed({ highlighted: ["t1"], team: { t5: "t1" } }, "t1", "t8");""")
             source = handle.read()
         self.assertIn('chief ? "Unmark chief" : "Mark as chief"', source)
         self.assertNotIn('"Highlight"', source)
+        # Marked: a shown chief opens its whole team; folded, only the members
+        # in the filter show (a marked one), and being a chief marks nobody.
+        self.assertIn("open ? members : filtered ? members.filter((x) => !x.outside) : []", source)
+        self.assertIn("if (inView.has(r) || r.highlighted || !chiefsShown.has(team[r.id])) continue;", source)
         # The old fold put every other agent of the project under its chiefs.
         self.assertNotIn("g.rows.filter((r) => !r.highlighted)", source)
 

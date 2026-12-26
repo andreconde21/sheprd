@@ -166,7 +166,9 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   agents the user put in a chief's team. The sidebar draws a member under its
   chief, in the chief's project, whatever project its own space is in. An
   agent is in one team at most and a chief is in none; an entry whose chief is
-  no longer marked means nothing. Missing means no teams.
+  no longer marked means nothing. Being a chief is not being `marked`: in a
+  filtered view a shown chief's fold opens its whole team, and folded it still
+  shows the members in that filter. Missing means no teams.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the
@@ -267,7 +269,9 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   agents the user put in a chief's team. The sidebar draws a member under its
   chief, in the chief's project, whatever project its own space is in. An
   agent is in one team at most and a chief is in none; an entry whose chief is
-  no longer marked means nothing. Missing means no teams.
+  no longer marked means nothing. Being a chief is not being `marked`: in a
+  filtered view a shown chief's fold opens its whole team, and folded it still
+  shows the members in that filter. Missing means no teams.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the

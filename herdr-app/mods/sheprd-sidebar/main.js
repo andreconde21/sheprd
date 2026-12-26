@@ -1787,21 +1787,23 @@ export default class SheprdSidebar extends View {
   // ---- chiefs of staff ---------------------------------------------------------
 
   // Each chief, then one line for its team ("6 agents · 2 need you"), which
-  // opens them below it, indented. Agents in no team keep their own place.
-  // Open teams are remembered per chief on this computer; in Needs you every
-  // team is open, so nothing that needs you hides behind a fold.
+  // opens all of them below it, indented. Folded, a filtered view still shows
+  // the members in its filter (a marked member in Marked, one that needs you
+  // in Needs you); All shows none. Being a chief marks nobody: a member is
+  // marked or not on its own. Agents in no team keep their own place. Open
+  // teams are remembered per chief on this computer.
   teamRows(t, g, row) {
     const team = teamMap(marks());
     const layout = teamLayout(g.rows, team, (r) => r.highlighted);
     if (!layout.some((x) => x.team?.length)) return g.rows.map(row).filter(Boolean);
     const opened = this.openTeams();
-    const always = view().filter === "needs-you";
+    const filtered = view().filter !== "all";
     const out = [];
     for (const { row: chief, team: members } of layout) {
       out.push(row(chief));
       if (!members?.length) continue;
       const key = chief.id;
-      const open = always || opened.has(key);
+      const open = opened.has(key);
       const needs = members.filter((r) => r.needs).length;
       const live = members.filter((r) => !r.offloaded && !r.closed).length;
       const off = members.filter((r) => r.offloaded).length;
@@ -1811,9 +1813,8 @@ export default class SheprdSidebar extends View {
       const top = members.reduce((best, r) => (r.rank > best.rank ? r : best), { rank: 0 });
       out.push(h_flex().id(`tm-${key}`).h(24).pl(10).pr(8).flex_none().gap(6).rounded(6).items_center()
         .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(always ? "Teams stay open in Needs you" : open ? "Fold the team under its chief" : "Show the team")
+        .tooltip(open ? "Fold the team under its chief" : "Show the whole team")
         .on_click((_e, cx) => {
-          if (always) return;
           const now = this.openTeams();
           now.has(key) ? now.delete(key) : now.add(key);
           try {
@@ -1828,7 +1829,7 @@ export default class SheprdSidebar extends View {
         .when(needs > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${needs} need${needs === 1 ? "s" : ""} you`)))
         .child(div().flex_1())
         .when(!open && top.rank >= 3, (el) => el.child(this.status(t, top.dot ?? "done", top.questions ?? 0))));
-      if (open) for (const r of members) {
+      for (const r of open ? members : filtered ? members.filter((x) => !x.outside) : []) {
         const el = row(r);
         if (el) out.push(v_flex().w_full().flex_none().pl(12).child(el));
       }
@@ -2220,7 +2221,17 @@ export default class SheprdSidebar extends View {
       this.groupSigs = null;
       return rail;
     }
-    const list = grouped(shown, v.filter === "needs-you" ? urgent : fixed);
+    // A shown chief's whole team is behind its fold, filter or not: members
+    // outside the filter (not marked, in Marked) show only when it is open.
+    const inView = new Set(shown);
+    const chiefsShown = new Set(shown.filter((r) => r.highlighted).map((r) => r.id));
+    const withTeams = [...shown];
+    for (const r of [...rows, ...ghosts]) {
+      if (inView.has(r) || r.highlighted || !chiefsShown.has(team[r.id])) continue;
+      r.outside = true;
+      withTeams.push(r);
+    }
+    const list = grouped(withTeams, v.filter === "needs-you" ? urgent : fixed);
     this.shownOrder = list.filter((g) => !g.other).map((g) => g.project.name);
     // The project each row is shown in (null: Other), for drops.
     this.shownInOf = new Map(list.flatMap((g) => g.rows.map((r) => [r.a.address, g.other ? null : g.project.name])));
@@ -2446,7 +2457,7 @@ export default class SheprdSidebar extends View {
       const when = this.changed[a.address]?.at;
       const gone = r.offloaded ? JSON.stringify(r.offloaded) : r.closed ? JSON.stringify([r.closed, closedBusyNow[closedId(r.closed)] ?? null]) : "";
       return [a.address, a.status, a.focused ? 1 : 0, a.seq, a.pane, a.space, a.tab, a.tab_index, a.space_name, a.tab_name, a.title, a.app, a.program?.name,
-        r.dot, r.questions, r.needs ? 1 : 0, r.held ? 1 : 0, r.name, r.summary, r.ticket?.id, r.ticket?.title, r.marked ? 1 : 0, r.highlighted ? 1 : 0,
+        r.dot, r.questions, r.needs ? 1 : 0, r.held ? 1 : 0, r.outside ? 1 : 0, r.name, r.summary, r.ticket?.id, r.ticket?.title, r.marked ? 1 : 0, r.highlighted ? 1 : 0,
         r.space?.id, r.space?.name, closing.has(a.address) ? 1 : 0, when ? duration(now - when) : "", gone, gone ? minute : ""].join("\u0001");
     };
     const sigs = new Map();
