@@ -1496,6 +1496,46 @@ return teamRenamed({ highlighted: ["t1"], team: { t5: "t1", t6: "t1" } }, "t5", 
 return teamRenamed({ highlighted: ["t1"], team: { t5: "t1" } }, "t1", "t8");""")
         self.assertEqual(out, {"highlighted": ["t8"], "team": {"t5": "t8"}})
 
+    def test_a_reopened_agent_keeps_its_project_and_chief_from_its_labels(self):
+        out = self.run_js("""
+const L = { "sheprd.view": "fw", "sheprd.project": "Ops", "sheprd.chief": "t38" };
+const rows = [
+  { id: "placed", labels: L },                                   // the document places it: that wins
+  { id: "reopened", labels: L },                                  // a new space, nothing in the document
+  { id: "other-pc", labels: { ...L, "sheprd.view": "omarchy" } }, // stamped by another sidebar: ignored
+  { id: "gone-project", labels: { ...L, "sheprd.project": "Nope" } },
+  { id: "chief-unmarked", labels: { ...L, "sheprd.chief": "t99" } },
+];
+const base = (r) => (r.id === "placed" ? "LF" : null);
+const out = labelPlaces(rows, base, (r) => r.labels, "fw", new Set(["Ops", "LF"]), new Set(["t38"]));
+return Object.fromEntries([...out].map(([k, v]) => [k, [v.project, v.chief]]));""")
+        self.assertEqual(out, {"placed": ["LF", None], "reopened": ["Ops", "t38"], "chief-unmarked": ["Ops", None]})
+
+    def test_a_new_team_agent_joins_its_teammates_project(self):
+        out = self.run_js("""
+const rows = [
+  { id: "ops-desk", labels: { "sheprd.team": "ops" } },
+  { id: "ops-new", labels: { "sheprd.team": "ops" } },
+  { id: "lonely", labels: { "sheprd.team": "pros" } },
+];
+const base = (r) => (r.id === "ops-desk" ? "Outsmartis ops" : null);
+const out = labelPlaces(rows, base, (r) => r.labels, "fw", new Set(["Outsmartis ops"]), new Set());
+return Object.fromEntries([...out].map(([k, v]) => [k, v.project]));""")
+        self.assertEqual(out, {"ops-desk": "Outsmartis ops", "ops-new": "Outsmartis ops"})
+
+    def test_team_layout_reads_each_rows_own_chief(self):
+        out = self.run_js("""
+const rows = [{ id: "c", chief: null, c: 1 }, { id: "m", chief: "c" }, { id: "x", chief: null }];
+return teamLayout(rows, null, (r) => r.c).map((e) => [e.row.id, e.team && e.team.map((x) => x.id)]);""")
+        self.assertEqual(out, [["c", ["m"]], ["x", None]])
+
+    def test_moves_and_leaving_a_team_stamp_labels_at_once(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        move = source.split("function moveSpace(space, name) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('{ "sheprd.project": name ?? "" }', move)
+        self.assertEqual(source.count('setLabels(addresses, { "sheprd.chief": "" })'), 3)
+
     def test_the_menu_says_mark_as_chief(self):
         with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
             source = handle.read()
@@ -1504,7 +1544,7 @@ return teamRenamed({ highlighted: ["t1"], team: { t5: "t1" } }, "t1", "t8");""")
         # Marked: a shown chief opens its whole team; folded, only the members
         # in the filter show (a marked one), and being a chief marks nobody.
         self.assertIn("open ? members : filtered ? members.filter((x) => !x.outside) : []", source)
-        self.assertIn("if (inView.has(r) || r.highlighted || !chiefsShown.has(team[r.id])) continue;", source)
+        self.assertIn("if (inView.has(r) || r.highlighted || !chiefsShown.has(r.chief)) continue;", source)
         # The old fold put every other agent of the project under its chiefs.
         self.assertNotIn("g.rows.filter((r) => !r.highlighted)", source)
 
