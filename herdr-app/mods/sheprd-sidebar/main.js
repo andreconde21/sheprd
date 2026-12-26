@@ -1122,9 +1122,12 @@ export default class SheprdSidebar extends View {
     // tool), by address: asked of a machine on hover, at most every 10 s.
     this.facts = new Map();
     this.factsAt = new Map();
-    if (!shared("sheprd.hostname")) {
-      exec("hostname", []).then((r) => r.code === 0 && setShared("sheprd.hostname", r.stdout.trim()), () => {});
-    }
+    // Read at every start: shared state moved to a new computer (26/12, omarchy
+    // to framework) kept the old name, and labels went under the old one's keys.
+    exec("hostname", []).then((r) => {
+      const name = r.code === 0 ? r.stdout.trim() : "";
+      if (name && name !== shared("sheprd.hostname")) setShared("sheprd.hostname", name);
+    }, () => {});
     cx.timer.every(CARDS_EVERY_MS, (cx) => this.loadCards(cx));
     // A render that left rows out draws again, at most REDRAW_TRIES times,
     // REDRAW_GAP_MS apart (redrawDue).
