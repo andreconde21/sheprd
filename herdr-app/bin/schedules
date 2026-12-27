@@ -633,12 +633,21 @@ class Seen:
         try:
             with open(path, encoding="utf-8") as f:
                 doc = json.load(f)
-            self.seen = {k: v for k, v in (doc.get("seen") or {}).items()
-                         if isinstance(v, list) and len(v) == 2 and now - v[1] < SEEN_KEEP}
+            num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+            self.seen = {k: list(v) for k, v in (doc.get("seen") or {}).items()
+                         if isinstance(k, str) and isinstance(v, list) and len(v) == 2
+                         and num(v[0]) and num(v[1]) and now - v[1] < SEEN_KEEP}
         except FileNotFoundError:
             self.fresh = True
-        except (OSError, ValueError, AttributeError):
-            self.seen = {}
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.seen = {}  # damaged file: start over; save() rewrites it
+        # Where the state cannot be kept, count from the file's last change on every run, as on a
+        # first run, so a dead job is still shown as missed.
+        d = os.path.dirname(path) or "."
+        while d and not os.path.exists(d):
+            d = os.path.dirname(d)
+        if not os.access(d or ".", os.W_OK) or (os.path.exists(path) and not os.access(path, os.W_OK)):
+            self.fresh = True
 
     @staticmethod
     def key(*parts):
@@ -660,7 +669,7 @@ class Seen:
                 json.dump({"v": 1, "seen": self.seen}, f)
             os.replace(tmp, self.path)
         except OSError:
-            pass  # read-only home: entries count from now on every run, never "missed" early
+            pass  # unwritable: __init__ already made entries count from their file's last change
 
 
 def due_run(cron, now, grace, since):

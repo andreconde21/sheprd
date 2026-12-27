@@ -445,6 +445,27 @@ class CollectTests(unittest.TestCase):
         self.assertFalse(new["missed"])
         self.assertIsNone(new["due"])
 
+    def test_a_damaged_state_file_keeps_the_cron_rows(self):
+        os.makedirs(os.path.dirname(self.seen), exist_ok=True)
+        for bad in ('{"seen":{"k":["a","b"]}}', '{"seen":{"k":["a", 1e18]}}', '{"seen":[1,2]}', '[]', 'not json'):
+            with open(self.seen, "w") as f:
+                f.write(bad)
+            jobs = {j["what"]: j for j in self.collect()["jobs"]}
+            self.assertIn("fail.sh", jobs, bad)
+            with open(self.seen) as f:
+                json.load(f)  # rewritten as a valid file
+
+    def test_an_unwritable_state_file_still_shows_a_dead_job(self):
+        # An existing state file that cannot be rewritten: without care, every entry would count as
+        # first seen now on every run, and a dead job would never show as missed.
+        os.makedirs(os.path.dirname(self.seen), exist_ok=True)
+        with open(self.seen, "w") as f:
+            json.dump({"v": 1, "seen": {}}, f)
+        with unittest.mock.patch.object(sch.os, "access", lambda p, m: False), \
+                unittest.mock.patch.object(sch.Seen, "save", lambda self: None):
+            for _ in range(2):
+                self.assertTrue({j["what"]: j for j in self.collect()["jobs"]}["fail.sh"]["missed"])
+
     def test_runs_as_a_script(self):
         # The panel and `ssh host 'python3 -' < schedules` run it for real: it must print one JSON object.
         env = {**os.environ, "XDG_CACHE_HOME": os.path.join(self.tmp.name, "xdg")}
