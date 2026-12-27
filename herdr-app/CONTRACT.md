@@ -298,3 +298,119 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   lack `marked`: read it as empty.
 - An agent "needs you" when blocked, done, or unread; a working agent with a
   staged-but-unsent answer also counts.
+
+## `schedules`: cron entries and timers (read-only)
+
+Not a herdr-core document: `herdr-app/bin/schedules` (installed to
+`~/.local/bin/schedules`, also with `--cards-only`) prints one JSON object on
+stdout. Its only write is `~/.cache/sheprd/schedules-seen.json` (or under
+`$XDG_CACHE_HOME`): when each crontab entry was first seen, keyed by a hash of
+the entry, no command text. The `sheprd-schedules` window runs it on each
+machine with `exec(…, { on })`, when it opens and every 5 minutes while open.
+It needs only python3 (`ssh host 'python3 -' < schedules` works too).
+
+Sources: `crontab -l` (the user it runs as), other users' spool files under
+`/var/spool/cron` when readable (as root), `/etc/crontab`, `/etc/cron.d/*`
+(names cron runs: letters, digits, `-`, `_`), and `systemctl list-timers --all`
+(JSON, else text) plus `systemctl show` for system and `--user` timers.
+Commented-out entries are not jobs.
+
+```json
+{
+  "v": 1, "host": "development-central", "user": "root", "now": 1798379926,
+  "tz": "WET", "utc_offset": 0,
+  "jobs": [
+    { "id": "cron:crontab -l:4", "kind": "cron", "scope": "crontab",
+      "source": "crontab -l", "line": 4, "user": "root",
+      "system": false, "package": null,
+      "what": "nightly db backup", "what_from": "tag", "comment": null,
+      "program": "db-backup",
+      "schedule": "0 3 * * *", "every": "daily 03:00", "interval_s": 86400,
+      "next": 1798426800, "last": 1798340401, "due": 1798340400, "last_known": true,
+      "result": null, "exit_code": null,
+      "card": "HZ-123", "agent": "infra-ops", "tagged": true,
+      "missed": false, "failed": false },
+    { "id": "timer:user:cockpit-backup.timer", "kind": "timer", "scope": "user",
+      "source": "/home/a/.config/systemd/user/cockpit-backup.timer",
+      "unit": "cockpit-backup.timer", "service": "cockpit-backup.service",
+      "user": "a", "system": false, "package": null,
+      "what": "Daily off-site snapshot of Cockpit", "what_from": "description",
+      "description": "Daily off-site snapshot of Cockpit", "program": "cockpit-backup.sh",
+      "schedule": "*-*-* 13:00:00", "every": "daily 13:00", "interval_s": 86400,
+      "next": 1798462800, "last": 1798376400, "due": 1798376400, "last_known": true,
+      "result": "failed", "result_text": "exit-code", "exit_code": 1, "active": "active",
+      "card": null, "agent": null, "tagged": false, "missed": false, "failed": true }
+  ],
+  "errors": []
+}
+```
+
+- Times are unix seconds (`next`/`last` null when unknown). `every` is the
+  schedule in plain words in the machine's own time zone (`tz`,
+  `utc_offset`), or the expression itself when it has no simple wording.
+  `interval_s` is the longest gap between upcoming runs (informational).
+- `what`, in this order: the tag's `what`, a cron comment line right above
+  the entry (its first clause; `#Ansible: name` gives `name`), the unit's (or
+  service's) Description, the program. `what_from` says which:
+  `tag` | `comment` | `description` | `program` | `unit`.
+- `program`: what the job runs, as a name only: the first program's basename,
+  or for an interpreter or wrapper (sh, bash, python3, node, env, sudo,
+  setpriv, nice, ionice, timeout, flock, a leading `cd …&&`) the script or
+  program after it (`python3 /opt/x/check.py --k v` → `check.py`); `curl` and
+  `wget` add the URL's host (`curl -u a:b https://h/p` → `curl h`). For a
+  timer, from its service's ExecStart. Commands and their arguments are never
+  in the JSON.
+- `system`: the operating system's own job, hidden by default. A unit file
+  under `/usr/lib`, `/lib` or `/usr/share`, or under `/etc` and owned by a
+  package; a `cron.d` file a package owns (`dpkg -S`, else `pacman -Qo`, else
+  `rpm -qf`; a known list of distribution names when there is none); an
+  `/etc/crontab` line that runs `run-parts`. `package` names the owner.
+- `result` (timers): `ok` (the service exited 0 since the manager started),
+  `failed` (its Result is not `success`, or it is in the failed state;
+  `exit_code` and `result_text` say how), `running`, or null (no run since
+  the manager started; `last` may still be known). Cron has no result: cron
+  does not log exit codes. Its `last` comes from cron's journal
+  (`CRON[…]: (user) CMD (command)`, the last 50 hours) when `journalctl` can
+  read it (`last_known`).
+- `due`: the last time the job should have run: the latest scheduled time at
+  least a grace period ago (cron 3 min; timers 15 min plus their
+  RandomizedDelaySec and AccuracySec) and after the job could have run (boot;
+  for cron, when the entry was first seen, which on the collector's first run
+  is its file's last change; for a timer, its start or its unit file's change;
+  for a cron job never seen in the journal, the start of the 50-hour window). Cron uses its own
+  evaluator; a timer's calendar is turned into the same form (no year, no `~`,
+  only this machine's time zone) and `OnUnitActiveSec`-style timers use
+  `last` + the period. null when none was due or it can't be told.
+- `missed`: a run was `due` and no run at or after it (within a minute) was
+  seen. Never for inactive timers, nor when `last_known` is false. Cron's
+  journal commands are compared with whitespace collapsed.
+- `failed` is `result == "failed"`. Clients show failed rows red, missed rows
+  amber, and put both first.
+- `errors`: sources that could not be read (one line each); the rest still come.
+- Secrets: arguments never leave the machine (see `program`). As a second net,
+  `what`, `program`, `comment`, `description` and `agent` are masked by the
+  collector (`…`): `password`/`passwd`/`pwd`/`secret`/`token` followed by a
+  value (after `:`, `=` or "is", or one with digits or symbols), `NAME=value`
+  anywhere (NAME stays), `-p<password>`, `--password`/`--token`/`--secret…`/
+  `--api-key` with `=` or a space, `user:password@` in URLs,
+  `Authorization`/`Cookie`/`X-…-Key|Token` header values, `Bearer|Basic|Token
+  <x>`, Kuma's `/api/push/<token>`, and 24+ character blobs of letters and
+  digits (hex, base64).
+
+### The tag: who made a job
+
+```
+# sheprd: card=HZ-123 agent=infra-ops what="nightly db backup"
+0 3 * * * /usr/local/bin/db-backup
+```
+
+- Cron: a comment line `# sheprd: key=value …` in the comment block right
+  above the entry (no blank line between). Values with spaces are quoted.
+- systemd: in the `[Unit]` section of the timer or its service (the timer
+  wins; drop-ins count), which systemd ignores:
+  `X-Sheprd-Card=HZ-123`, `X-Sheprd-Agent=infra-ops`, `X-Sheprd-What=nightly db backup`.
+- Keys: `card` (a board card id, `^[A-Z][A-Z0-9]*-\d+$`, upper-cased; anything
+  else is kept as `card_raw` and not linked), `agent` (its hc name), `what`
+  (plain words). Any one of `card`/`agent` makes the job `tagged`; clients
+  show the rest as "untagged" and link a card to
+  `https://projectstasks.outsmartis.dev/tasks/<card>`.

@@ -1,0 +1,1218 @@
+#!/usr/bin/env python3
+"""schedules: every cron entry and systemd timer on this machine, as JSON (sheprd, SHE-100034).
+
+Read-only: it reads crontabs, /etc/crontab, /etc/cron.d and asks systemd about its timers
+(system and --user); it never edits a job. The sheprd Schedules panel runs it on each machine
+(herdr-app/CONTRACT.md has the JSON and the tag format).
+
+  schedules              JSON on stdout
+  schedules --pretty     the same, indented
+
+Who made a job, from a one-line tag:
+  cron:     a comment right above the entry   # sheprd: card=HZ-123 agent=infra-ops what="nightly db backup"
+  systemd:  in the timer's (or its service's) [Unit]   X-Sheprd-Card= X-Sheprd-Agent= X-Sheprd-What=
+
+No dependencies beyond python3 (3.8+): the laptop runs it as `python3 - < schedules` too.
+"""
+
+import datetime as dt
+import getpass
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import hashlib
+import urllib.parse
+
+V = 1
+CRON_D = "/etc/cron.d"
+ETC_CRONTAB = "/etc/crontab"
+SPOOLS = ("/var/spool/cron/crontabs", "/var/spool/cron")
+# cron.d files distributions ship, for machines where no package manager can say.
+KNOWN_SYSTEM_CRON = {
+    "e2scrub_all", "popularity-contest", "sysstat", "php", "certbot", "anacron", "0hourly",
+    "mdadm", "zfsutils-linux", "raid-check", "ntpsec", "apt-compat", "dpkg", "logrotate",
+    "man-db", "bsdmainutils", "sa-update", "mailman", "unattended-upgrades",
+}
+SYSTEM_PREFIXES = ("/usr/lib/", "/lib/", "/usr/share/")
+JOURNAL_HOURS = 50  # cron's own log lines: last runs of jobs that ran in the last two days
+CRON_GRACE = 3 * 60  # cron logs a job as it starts
+TIMER_GRACE = 15 * 60  # plus the timer's RandomizedDelaySec and AccuracySec
+SLACK = 60
+
+# ---------- small helpers ----------
+
+
+def run(argv, timeout=20):
+    """(code, stdout, stderr); code 127 when the program is missing."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, errors="replace")
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"{argv[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]}: timed out"
+    except OSError as e:
+        return 126, "", str(e)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def plural(n, one):
+    return f"{n} {one}"
+
+
+# ---------- secrets ----------
+
+MASK = "…"
+_Q = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'&;|]+)"
+REDACTIONS = [
+    # user:password@ in URLs (the user stays)
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]*:)[^/\s@]+@", re.I), r"\1" + MASK + "@"),
+    # Authorization / *-Key / *-Token / Cookie headers, then Bearer/Basic/Token schemes
+    (re.compile(r"((?:Authorization|Proxy-Authorization|Cookie|X-[\w-]*(?:Key|Token|Secret|Auth)[\w-]*)\s*:\s*)[^\"'\n]+", re.I), r"\1" + MASK),
+    (re.compile(r"\b(Bearer|Basic|Token)\s+[^\s\"']+", re.I), r"\1 " + MASK),
+    # --password x, --password=x, --token x, --secret-key=x, --api-key x, ...
+    (re.compile(r"((?<!\S)--?(?:password|passwd|pass|token|secret|api[-_]?key|auth[-_]?token|access[-_]?key)[\w-]*)(=|\s+)" + _Q, re.I), r"\1\2" + MASK),
+    # -p<password> (mysql, mysqldump, ...)
+    (re.compile(r"(?<!\S)-p(?=[^\s-])\S+"), "-p" + MASK),
+    # NAME=value anywhere: environment, query strings, key=value arguments
+    (re.compile(r"\b([A-Za-z_][A-Za-z0-9_.-]*)=" + _Q), r"\1=" + MASK),
+    # push tokens in uptime-monitor URLs (Kuma's /api/push/<token>)
+    (re.compile(r"(/api/push/)[^/?\s\"']+"), r"\1" + MASK),
+]
+# Long hex or base64-looking blobs: 24+ characters with both letters and digits.
+BLOB = re.compile(r"[A-Za-z0-9+_-]{24,}={0,2}")
+
+
+def redact(text):
+    """The text with anything that looks like a secret masked (NAME=value keeps NAME)."""
+    if not text:
+        return text
+    out = BLOB.sub(lambda m: MASK if re.search(r"\d", m.group()) and re.search(r"[A-Za-z]", m.group()) else m.group(), text)
+    for pattern, repl in REDACTIONS:
+        out = pattern.sub(repl, out)
+    return PROSE.sub(_prose, out)
+
+
+# "password: x", "token=x", "secret is x", "pwd x1!": the word stays, the value goes. A plain word
+# after it without a separator ("secret scrub") is prose, not a value.
+PROSE = re.compile(r"\b(passwords?|passwd|pwd|secrets?|tokens?)\b(\s*[:=]\s*|\s+is\s+|\s+)([^\s,;)]+)", re.I)
+
+
+def _prose(m):
+    word, sep, value = m.groups()
+    if value.startswith(MASK):
+        return m.group(0)
+    if ":" in sep or "=" in sep or " is " in f" {sep.strip()} " or re.search(r"[\d\W_]", value):
+        return f"{word}{sep}{MASK}"
+    return m.group(0)
+
+
+def squash(text):
+    """Whitespace collapsed, to compare a crontab command with cron's journal line."""
+    return " ".join((text or "").split())
+
+
+# ---------- tags ----------
+
+TAG_RE = re.compile(r"^\s*#\s*sheprd:\s*(.*)$", re.I)
+CARD_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+
+
+def parse_tag(text):
+    """`card=X agent=Y what="..."` -> dict of the known keys (quotes allowed, unknown keys dropped)."""
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = text.split()
+    out = {}
+    for w in words:
+        k, sep, v = w.partition("=")
+        k = k.strip().lower()
+        if sep and k in ("card", "agent", "what") and v.strip():
+            out[k] = v.strip()
+    if "card" in out:
+        out["card"] = out["card"].upper()
+    return out
+
+
+def unit_tags(text):
+    """X-Sheprd-Card/-Agent/-What from a unit file's [Unit] section (later files override)."""
+    out = {}
+    section = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            continue
+        if section != "Unit" or "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        key = {"x-sheprd-card": "card", "x-sheprd-agent": "agent", "x-sheprd-what": "what"}.get(k.lower())
+        if key and v:
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            out[key] = v.upper() if key == "card" else v
+    return out
+
+
+# ---------- cron expressions ----------
+
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+DAYS = {d: i for i, d in enumerate(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])}
+DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+MACROS = {
+    "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *",
+}
+FIELDS = [(0, 59, None), (0, 23, None), (1, 31, None), (1, 12, MONTHS), (0, 7, DAYS)]
+
+
+class CronError(ValueError):
+    pass
+
+
+def _value(text, names):
+    t = text.lower()
+    if names and t in names:
+        return names[t]
+    if not t.isdigit():
+        raise CronError(f"bad value {text!r}")
+    return int(t)
+
+
+def parse_field(text, lo, hi, names=None):
+    """One cron field -> sorted list of values. Raises CronError."""
+    out = set()
+    for part in text.split(","):
+        if not part:
+            raise CronError("empty list item")
+        rng, slash, step = part.partition("/")
+        step = int(step) if step else 1
+        if step <= 0:
+            raise CronError("bad step")
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            x, y = rng.split("-", 1)
+            a, b = _value(x, names), _value(y, names)
+        else:
+            a = _value(rng, names)
+            b = hi if slash else a  # "5/10" means from 5 to the end
+        if a < lo or b > hi or a > b:
+            raise CronError(f"{part!r} out of range")
+        out.update(range(a, b + 1, step))
+    return sorted(out)
+
+
+class Cron:
+    """A parsed five-field cron expression (Vixie semantics: day-of-month OR day-of-week
+    when both are restricted)."""
+
+    def __init__(self, expr):
+        self.expr = expr.strip()
+        e = MACROS.get(self.expr.lower(), self.expr)
+        if e.lower() == "@reboot":
+            self.reboot = True
+            return
+        self.reboot = False
+        parts = e.split()
+        if len(parts) != 5:
+            raise CronError("not five fields")
+        self.raw = parts
+        self.minute, self.hour, self.dom, self.month, dow = (
+            parse_field(p, lo, hi, names) for p, (lo, hi, names) in zip(parts, FIELDS))
+        self.dow = sorted({d % 7 for d in dow})
+        self.dom_star = parts[2].startswith("*")
+        self.dow_star = parts[4].startswith("*")
+
+    def day_matches(self, d):
+        if d.month not in self.month:
+            return False
+        dom_ok = d.day in self.dom
+        dow_ok = (d.isoweekday() % 7) in self.dow
+        if self.dom_star and self.dow_star:
+            return True
+        if self.dom_star:
+            return dow_ok
+        if self.dow_star:
+            return dom_ok
+        return dom_ok or dow_ok
+
+    def next_after(self, after, limit_days=366 * 5):
+        """The first firing strictly after `after` (a naive local datetime), or None."""
+        if self.reboot:
+            return None
+        start = (after + dt.timedelta(minutes=1)).replace(second=0, microsecond=0)
+        day = start.date()
+        for _ in range(limit_days):
+            if self.day_matches(day):
+                first_day = day == start.date()
+                for h in self.hour:
+                    if first_day and h < start.hour:
+                        continue
+                    for m in self.minute:
+                        if first_day and h == start.hour and m < start.minute:
+                            continue
+                        return dt.datetime.combine(day, dt.time(h, m))
+            day += dt.timedelta(days=1)
+        return None
+
+    def prev_before(self, before, limit_days=400):
+        """The last firing at or before `before` (a naive local datetime), or None."""
+        if self.reboot:
+            return None
+        end = before.replace(second=0, microsecond=0)
+        day = end.date()
+        for _ in range(limit_days):
+            if self.day_matches(day):
+                last_day = day == end.date()
+                for h in reversed(self.hour):
+                    if last_day and h > end.hour:
+                        continue
+                    for m in reversed(self.minute):
+                        if last_day and h == end.hour and m > end.minute:
+                            continue
+                        return dt.datetime.combine(day, dt.time(h, m))
+            day -= dt.timedelta(days=1)
+        return None
+
+    def runs(self, after, n):
+        out = []
+        t = after
+        for _ in range(n):
+            t = self.next_after(t)
+            if t is None:
+                break
+            out.append(t)
+        return out
+
+    def interval(self, after):
+        """The longest gap between upcoming runs, in seconds (None at boot-only)."""
+        runs = self.runs(after, 12)
+        if len(runs) < 2:
+            return None
+        return int(max((b - a).total_seconds() for a, b in zip(runs, runs[1:])))
+
+    def words(self):
+        """The schedule in plain words ("daily 03:00", "every 30 min"), else the expression."""
+        if self.reboot:
+            return "at boot"
+        mi, ho, dom, mo, dow = self.raw
+        every = lambda f: re.fullmatch(r"\*/(\d+)", f)  # noqa: E731
+        hm = lambda h, m: f"{h:02d}:{m:02d}"  # noqa: E731
+        all_days = dom == "*" and mo == "*" and dow == "*"
+        if all_days and ho == "*":
+            if mi == "*":
+                return "every minute"
+            if every(mi) or re.fullmatch(r"\d+-\d+/\d+", mi):
+                n = int(mi.rsplit("/", 1)[1])
+                return "every minute" if n == 1 else f"every {n} min"
+            if len(self.minute) == 1:
+                return "hourly" if self.minute[0] == 0 else f"hourly at :{self.minute[0]:02d}"
+            gaps = {b - a for a, b in zip(self.minute, self.minute[1:])} | {60 - self.minute[-1] + self.minute[0]}
+            if len(gaps) == 1:
+                return f"every {gaps.pop()} min"
+            return "hourly at " + ", ".join(f":{m:02d}" for m in self.minute)
+        if len(self.minute) != 1:
+            return self.expr
+        m = self.minute[0]
+        if all_days and every(ho):
+            return f"every {int(every(ho).group(1))} h" + (f" at :{m:02d}" if m else "")
+        if ho == "*":
+            return self.expr
+        times = ", ".join(hm(h, m) for h in self.hour)
+        if all_days:
+            return f"daily {times}"
+        if dom == "*" and mo == "*":
+            return f"{self._days()} {times}"
+        if dow == "*" and mo == "*" and len(self.dom) == 1:
+            return f"monthly day {self.dom[0]} {times}"
+        if dow == "*" and len(self.dom) == 1 and len(self.month) == 1:
+            return f"yearly {self.dom[0]}/{self.month[0]} {times}"
+        return self.expr
+
+    def _days(self):
+        d = self.dow
+        if d == [1, 2, 3, 4, 5]:
+            return "Mon–Fri"
+        if len(d) == 1:
+            return f"weekly {DAY_NAMES[d[0]]}"
+        return ", ".join(DAY_NAMES[x] for x in d)
+
+
+# ---------- cron files ----------
+
+DISABLED_ENTRY = re.compile(r"(?:^|[\s:])(?:[\d*/,\-]+\s+){4}[\d*/,\-a-zA-Z]+\s+\S")
+# The lines `crontab` writes at the top of a spool file.
+CRONTAB_HEADER = re.compile(r"^(DO NOT EDIT THIS FILE|\(.*(installed on|Cron version).*\)$)")
+ENV_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+
+
+def parse_crontab(text, with_user=False):
+    """Entries of a crontab ('user' column when `with_user`, as /etc/crontab and cron.d):
+    [{schedule, command, user?, tag, comment, line}]. Commented-out entries are skipped."""
+    entries = []
+    block = []  # the comment lines right above the current line
+    for n, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            block = []
+            continue
+        if line.startswith("#"):
+            block.append(line)
+            continue
+        if ENV_LINE.match(line) and not line.startswith("@"):
+            block = []
+            continue
+        if line.startswith("@"):
+            parts = line.split(None, 2 if with_user else 1)
+            schedule, rest = parts[0], parts[1:]
+        else:
+            parts = line.split(None, 6 if with_user else 5)
+            schedule, rest = " ".join(parts[:5]), parts[5:]
+        if with_user:
+            if len(rest) < 2:
+                block = []
+                continue
+            user, command = rest[0], rest[1]
+        else:
+            if not rest:
+                block = []
+                continue
+            user, command = None, rest[0]
+        tag = {}
+        comment = None
+        for c in block:
+            m = TAG_RE.match(c)
+            if m:
+                tag = parse_tag(m.group(1))
+        if block and not TAG_RE.match(block[-1]):
+            last = block[-1].lstrip("#").strip()
+            if last and not DISABLED_ENTRY.search(last) and not CRONTAB_HEADER.match(last):
+                comment = last
+        entries.append({"schedule": schedule, "command": command, "user": user, "tag": tag,
+                        "comment": comment, "line": n})
+        block = []
+    return entries
+
+
+def comment_words(comment):
+    """A comment as a job's name: Ansible's `Ansible: name`, else its first clause."""
+    if not comment:
+        return None
+    c = re.sub(r"^Ansible:\s*", "", comment)
+    c = re.sub(r"\s*\([^)]*\)", "", c)
+    c = re.split(r"(?<=\w)[:.;]\s|\s—\s|\s-\s", c, maxsplit=1)[0].strip()
+    return c[:80] or None
+
+
+# Programs that run another program: what follows them (after their options) is the job.
+RUNNERS = {"env", "sudo", "doas", "setpriv", "nice", "ionice", "timeout", "flock", "nohup", "exec",
+           "stdbuf", "chrt", "taskset", "chronic", "unbuffer", "time", "xargs", "runuser", "su", "command", "builtin"}
+# Interpreters: what follows them is the script they run.
+INTERPRETERS = {"sh", "bash", "dash", "zsh", "ksh", "python", "python3", "node", "deno", "bun", "perl",
+                "ruby", "php", "lua", "Rscript", "pwsh", "uv", "uvx"}
+# Options that take a value as the next word, per program (the value is skipped, never shown).
+VALUE_OPTS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u"}, "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}, "stdbuf": {"-i", "-o", "-e"},
+    "chrt": {"-p"}, "taskset": {"-p"}, "runuser": {"-u", "-g", "-G", "-l"}, "su": {"-c", "-s", "-g", "-G"},
+    "python": {"-W", "-X"}, "python3": {"-W", "-X"}, "node": {"-r", "--require"}, "uv": {"--with", "--python", "-p"},
+}
+SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "(", ")", "time"}
+SKIP_SEGMENTS = {"cd", "test", "[", "[[", "true", "false", ":", "export", "set", "umask", "source", ".", "exit", "sleep", "unset"}
+SCRIPT_EXT = re.compile(r"\.(py|sh|bash|js|mjs|cjs|ts|rb|pl|php|lua|R|ps1)$")
+
+
+def _name(word):
+    """A word as a bare file name: its basename, nothing but name characters."""
+    return re.sub(r"[^\w.+-]", "", os.path.basename(word.rstrip("/")))[:48]
+
+
+def _host(words):
+    for w in words:
+        if "://" in w:
+            try:
+                return urllib.parse.urlsplit(w).hostname
+            except ValueError:
+                return None
+    return None
+
+
+def _program(words, depth=0):
+    """The job's program from one command's words: never its arguments."""
+    while words and (ENV_LINE.match(words[0]) or words[0] in SHELL_WORDS):
+        words = words[1:]
+    if not words or depth > 6:
+        return None
+    head = _name(words[0])
+    rest = words[1:]
+    if head in RUNNERS or head in INTERPRETERS:
+        takes = VALUE_OPTS.get(head, set())
+        if head in ("sh", "bash", "dash", "zsh", "ksh", "su") and "-c" in rest:
+            inner = rest[rest.index("-c") + 1:]
+            return program_words(inner[0], depth + 1) if inner else head
+        if head in ("python", "python3") and "-m" in rest:
+            i = rest.index("-m")
+            return _name(rest[i + 1]) if i + 1 < len(rest) else head
+        if head in ("python", "python3", "node", "perl", "ruby", "php", "deno", "bun") and any(a in ("-c", "-e", "-E", "eval") for a in rest[:1]):
+            return head
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                i += 1
+                break
+            if a.startswith("-"):
+                i += 2 if a in takes else 1
+                continue
+            if head == "env" and ENV_LINE.match(a):
+                i += 1
+                continue
+            break
+        rest = rest[i:]
+        if head == "timeout" and rest:
+            rest = rest[1:]  # the duration
+        if head == "flock" and rest:
+            rest = rest[1:]  # the lock file
+            if rest and rest[0] in ("-c", "--command"):
+                return program_words(rest[1], depth + 1) if len(rest) > 1 else head
+        if not rest:
+            return head
+        if head in INTERPRETERS and head not in ("uv", "uvx"):
+            return _name(rest[0]) or head
+        if head in ("uv", "uvx") and rest[0] == "run":
+            rest = rest[1:]
+        return _program(rest, depth + 1) or head
+    if head in ("curl", "wget"):
+        host = _host(rest)
+        return f"{head} {host}" if host else head
+    return head or None
+
+
+def _segments(command):
+    """The command's simple commands as word lists, split at `&&`, `||`, `;`, `|`, `(`, `)`
+    outside quotes."""
+    try:
+        # Command substitutions are not the job (`[ $(df …) -ge 88 ] && docker …`).
+        command = re.sub(r"\$\([^()]*\)|`[^`]*`", "X", command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    out, cur = [], []
+    for tok in tokens:
+        if tok and set(tok) <= set("&|;()\n"):
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    out.append(cur)
+    return [w for w in out if w]
+
+
+def program_words(command, depth=0):
+    """What a command runs, as a name and nothing more: the first program's basename, or the
+    script an interpreter or wrapper runs (`python3 /opt/x/check.py --k v` -> `check.py`,
+    `cd /a && ./run.sh` -> `run.sh`, `curl -u a:b https://h/p` -> `curl h`). Arguments never
+    come out, so no secret in them can."""
+    for words in _segments(command or ""):
+        while words and (ENV_LINE.match(words[0]) or words[0] in SHELL_WORDS):
+            words = words[1:]
+        if not words or words[0] in SKIP_SEGMENTS or words[0].startswith("["):
+            continue
+        if words[0] in ("command", "type", "which", "hash") and (words[0] != "command" or words[1:2] in (["-v"], ["-V"])):
+            continue  # a check that a program exists, not the job
+        name = _program(words, depth)
+        if name:
+            return name
+    return None
+
+
+def package_owners(paths):
+    """{path: package} for the files a package manager owns (dpkg, then pacman, then rpm);
+    None when the machine has none of them."""
+    if not paths:
+        return {}
+    owners = {}
+    if shutil.which("dpkg"):
+        _, out, _ = run(["dpkg", "-S", *paths])
+        for line in out.splitlines():
+            pkg, sep, path = line.partition(": ")
+            if sep and path.strip() in paths:
+                owners[path.strip()] = pkg.split(":")[0]
+        return owners
+    if shutil.which("pacman"):
+        for p in paths:
+            code, out, _ = run(["pacman", "-Qqo", p])
+            if code == 0 and out.strip():
+                owners[p] = out.strip()
+        return owners
+    if shutil.which("rpm"):
+        for p in paths:
+            code, out, _ = run(["rpm", "-qf", "--qf", "%{NAME}", p])
+            if code == 0 and out.strip():
+                owners[p] = out.strip()
+        return owners
+    return None
+
+
+def cron_last_runs(errors):
+    """{(user, command): unix seconds} from cron's journal lines `CRON[n]: (user) CMD (command)`."""
+    if not shutil.which("journalctl"):
+        return None
+    for unit in ("cron.service", "cronie.service", "crond.service"):
+        code, out, err = run(["journalctl", "-u", unit, "--since", f"-{JOURNAL_HOURS}h", "-o", "short-unix",
+                              "--no-pager", "-q"], timeout=15)
+        if code != 0:
+            continue
+        last = {}
+        seen = False
+        for line in out.splitlines():
+            m = re.match(r"^(\d+(?:\.\d+)?)\s+\S+\s+\S+:\s+\((\S+)\)\s+CMD\s+\((.*)\)\s*$", line)
+            if m:
+                seen = True
+                last[(m.group(2), squash(m.group(3)))] = float(m.group(1))
+        if seen:
+            return last
+    return None
+
+
+def boot_time():
+    """Unix seconds the machine booted (Linux /proc/stat), else None."""
+    text = read("/proc/stat") or ""
+    m = re.search(r"^btime\s+(\d+)", text, re.M)
+    return int(m.group(1)) if m else None
+
+
+def mtime(path):
+    try:
+        return int(os.stat(path).st_mtime)
+    except (OSError, TypeError):
+        return None
+
+
+def seen_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "sheprd", "schedules-seen.json")
+
+
+SEEN_KEEP = 30 * 86400
+
+
+class Seen:
+    """When each crontab entry was first seen, so a run due before it existed is not "missed".
+    The collector's only write: ~/.cache/sheprd/schedules-seen.json, keyed by a hash of the entry
+    (no command text on disk). An entry absent from an existing file is new (first seen now); with
+    no file yet, an entry counts from its file's last change."""
+
+    def __init__(self, path, now):
+        self.path, self.now = path, now
+        self.fresh = False
+        self.seen = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+            self.seen = {k: list(v) for k, v in (doc.get("seen") or {}).items()
+                         if isinstance(k, str) and isinstance(v, list) and len(v) == 2
+                         and num(v[0]) and num(v[1]) and now - v[1] < SEEN_KEEP}
+        except FileNotFoundError:
+            self.fresh = True
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.seen = {}  # damaged file: start over; save() rewrites it
+        # Where the state cannot be kept, count from the file's last change on every run, as on a
+        # first run, so a dead job is still shown as missed.
+        d = os.path.dirname(path) or "."
+        while d and not os.path.exists(d):
+            d = os.path.dirname(d)
+        if not os.access(d or ".", os.W_OK) or (os.path.exists(path) and not os.access(path, os.W_OK)):
+            self.fresh = True
+
+    @staticmethod
+    def key(*parts):
+        return hashlib.sha256("\0".join(str(p) for p in parts).encode()).hexdigest()[:20]
+
+    def first(self, key, fallback):
+        if key in self.seen:
+            self.seen[key][1] = self.now
+            return self.seen[key][0]
+        first = fallback if self.fresh and fallback else self.now
+        self.seen[key] = [first, self.now]
+        return first
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "seen": self.seen}, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass  # unwritable: __init__ already made entries count from their file's last change
+
+
+def due_run(cron, now, grace, since):
+    """The last time `cron` should have fired, at least `grace` seconds ago and after `since`
+    (when the job, its file or the machine appeared), as unix seconds; None when none was due."""
+    if cron is None:
+        return None
+    prev = cron.prev_before(dt.datetime.fromtimestamp(now - grace))
+    if prev is None:
+        return None
+    at = int(time.mktime(prev.timetuple()))
+    return at if since is None or at > since else None
+
+
+def cron_jobs(now, errors):
+    me = getpass.getuser()
+    sources = []  # (source, text, with_user, user, is_file)
+    own_spool = None
+    code, out, err = run(["crontab", "-l"])
+    if code == 0:
+        sources.append(("crontab -l", out, False, me, None))
+        own_spool = next((os.path.join(d, me) for d in SPOOLS if os.path.exists(os.path.join(d, me))), None)
+    elif code != 127 and "no crontab" not in err.lower():
+        errors.append(f"crontab -l: {err.strip()[:120]}")
+    for spool in SPOOLS:
+        try:
+            names = sorted(os.listdir(spool))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(spool, name)
+            if name == me or name.startswith(".") or not os.path.isfile(path):
+                continue
+            text = read(path)
+            if text is not None:
+                sources.append((path, text, False, name, None))
+        break
+    text = read(ETC_CRONTAB)
+    if text is not None:
+        sources.append((ETC_CRONTAB, text, True, None, ETC_CRONTAB))
+    try:
+        names = sorted(os.listdir(CRON_D))
+    except OSError:
+        names = []
+    # cron skips files with dots or other odd characters in their names (run-parts rules).
+    cron_d = [os.path.join(CRON_D, n) for n in names if re.fullmatch(r"[A-Za-z0-9_-]+", n)]
+    owners = package_owners(cron_d)
+    known_only = owners is None
+    owners = owners or {}
+    for path in cron_d:
+        text = read(path)
+        if text is None:
+            errors.append(f"{path}: not readable")
+            continue
+        sources.append((path, text, True, None, path))
+
+    last_runs = cron_last_runs(errors)
+    seen = Seen(seen_path(), now)
+    journal_from = now - JOURNAL_HOURS * 3600
+    boot = boot_time()
+    local_now = dt.datetime.fromtimestamp(now)
+    jobs = []
+    for source, text, with_user, user, file in sources:
+        for e in parse_crontab(text, with_user):
+            who = e["user"] or user
+            try:
+                cron = Cron(e["schedule"])
+            except (CronError, ValueError) as exc:
+                errors.append(f"{source}:{e['line']}: {exc}")
+                cron = None
+            if file == ETC_CRONTAB:
+                system = "run-parts" in e["command"]
+            elif file:
+                base = os.path.basename(file)
+                system = file in owners or (known_only and base in KNOWN_SYSTEM_CRON)
+            else:
+                system = False
+            nxt = cron.next_after(local_now) if cron else None
+            interval = cron.interval(local_now) if cron else None
+            last = None
+            if last_runs is not None:
+                last = last_runs.get((who, squash(e["command"])))
+            # Runs due before the entry appeared, the machine booted or the journal starts can't be judged.
+            changed = mtime(file) if file else (mtime(source) if source != "crontab -l" else mtime(own_spool))
+            first = seen.first(Seen.key(source, who, e["schedule"], e["command"]), changed)
+            since = max(x for x in (first, boot, journal_from if last is None else None, 0) if x is not None)
+            due = due_run(cron, now, CRON_GRACE, since) if last_runs is not None else None
+            tag = e["tag"]
+            program = program_words(e["command"])
+            what, what_from = (tag.get("what"), "tag") if tag.get("what") else (
+                (comment_words(e["comment"]), "comment") if comment_words(e["comment"]) else (program or "?", "program"))
+            jobs.append(finish({
+                "id": f"cron:{source}:{e['line']}",
+                "kind": "cron",
+                "scope": "crontab" if file is None else ("cron.d" if file != ETC_CRONTAB else "etc-crontab"),
+                "source": source,
+                "line": e["line"],
+                "user": who,
+                "system": bool(system),
+                "package": owners.get(file) if file else None,
+                "what": what,
+                "what_from": what_from,
+                "comment": e["comment"],
+                "program": program,
+                "due": due,
+                "schedule": e["schedule"],
+                "every": cron.words() if cron else e["schedule"],
+                "interval_s": interval,
+                "next": int(time.mktime(nxt.timetuple())) if nxt else None,
+                "last": int(last) if last else None,
+                "last_known": last_runs is not None,
+                "result": None,
+                "exit_code": None,
+                "card": tag.get("card"),
+                "agent": tag.get("agent"),
+            }, now))
+    seen.save()
+    return jobs
+
+
+# ---------- systemd timers ----------
+
+DURATION_UNITS = {
+    "us": 1e-6, "usec": 1e-6, "ms": 1e-3, "msec": 1e-3, "s": 1, "sec": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "minute": 60, "minutes": 60, "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400, "w": 604800, "week": 604800, "weeks": 604800,
+    "M": 2629800, "month": 2629800, "months": 2629800, "y": 31557600, "year": 31557600, "years": 31557600,
+}
+
+
+def parse_duration(text):
+    """systemd's `1h 30min`, `6h`, `90` (seconds) -> seconds, or None."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    total = 0.0
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)", text):
+        if unit not in DURATION_UNITS:
+            return None
+        total += float(num) * DURATION_UNITS[unit]
+    return total or None
+
+
+def duration_words(seconds):
+    s = int(seconds)
+    for size, name in ((604800, "w"), (86400, "d"), (3600, "h"), (60, "min")):
+        if s >= size and s % size == 0:
+            return f"{s // size} {name}"
+    if s >= 3600:
+        return f"{s / 3600:.1f} h"
+    if s >= 60:
+        return f"{s // 60} min"
+    return f"{s} s"
+
+
+def calendar_words(spec):
+    """A normalized OnCalendar (`*-*-* 03:00:00`, `Mon *-*-* 06:00:00`, `*-*-* *:00/15:00`) in
+    plain words, else the spec as given."""
+    s = spec.strip()
+    zone = re.search(r"\s+(UTC|[A-Za-z_]+/[A-Za-z_/+-]+)$", s)
+    if zone:
+        words = calendar_words(s[:zone.start()])
+        return s if words == s[:zone.start()].strip() else f"{words} {zone.group(1).rsplit('/', 1)[-1].replace('_', ' ')}"
+    m = re.fullmatch(r"(?:(\S+)\s+)?(\S+-\S+-\S+)\s+(\S+):(\S+):(\S+)", s)
+    if not m:
+        return s
+    dows, date, hh, mm, ss = m.groups()
+    once = re.fullmatch(r"(\d{4})-(\d+)-(\d+)", m.group(2))
+    if once and not dows and re.fullmatch(r"\d+", hh) and re.fullmatch(r"\d+", mm):
+        return f"once {int(once.group(3))}/{int(once.group(2))}/{once.group(1)} {hh.zfill(2)}:{mm.zfill(2)}"
+    if date == "*-*-*" and not dows and hh == "*" and mm == "*" and re.fullmatch(r"\d+", ss):
+        return "every minute"
+    if ss not in ("00", "0"):
+        return s
+    two = lambda x: x.zfill(2)  # noqa: E731
+    every = lambda f: re.fullmatch(r"(\d+)/(\d+)", f)  # noqa: E731
+    if date == "*-*-*" and not dows:
+        if hh == "*":
+            if mm in ("00", "0"):
+                return "hourly"
+            if every(mm):
+                return f"every {int(every(mm).group(2))} min"
+            if re.fullmatch(r"\d+", mm):
+                return f"hourly at :{two(mm)}"
+            if re.fullmatch(r"[\d,]+", mm):
+                return "hourly at " + ", ".join(f":{two(x)}" for x in mm.split(","))
+            return s
+        if every(hh) and re.fullmatch(r"\d+", mm):
+            return f"every {int(every(hh).group(2))} h" + ("" if int(mm) == 0 else f" at :{two(mm)}")
+        if re.fullmatch(r"[\d,]+", hh) and re.fullmatch(r"\d+", mm):
+            return "daily " + ", ".join(f"{two(h)}:{two(mm)}" for h in hh.split(","))
+        return s
+    if not re.fullmatch(r"\d+", hh) or not re.fullmatch(r"\d+", mm):
+        return s
+    at = f"{two(hh)}:{two(mm)}"
+    if date == "*-*-*" and dows:
+        days = dows.replace("..", "–")
+        return f"{'weekly ' if re.fullmatch(r'[A-Za-z]+', dows) else ''}{days} {at}"
+    md = re.fullmatch(r"\*-\*-(\d+)", date)
+    if md and not dows:
+        return f"monthly day {int(md.group(1))} {at}"
+    my = re.fullmatch(r"\*-(\d+)-(\d+)", date)
+    if my and not dows:
+        return f"yearly {int(my.group(2))}/{int(my.group(1))} {at}"
+    return s
+
+
+def monotonic_specs(text):
+    """`{ OnUnitActiveUSec=1min 30s ; next_elapse=… }` lines -> [("OnUnitActive", "1min 30s")]."""
+    return re.findall(r"(On\w+?)U?Sec=(.*?)\s*;", text or "")
+
+
+def _cron_list(field, lo, hi):
+    """One systemd calendar component (`00/15`, `1..5`, `04,10`, `*`) as a cron field, else None."""
+    out = []
+    for part in field.split(","):
+        m = re.fullmatch(r"(\*|\d+)(?:\.\.(\d+))?(?:/(\d+))?", part)
+        if not m:
+            return None
+        start, end, step = m.groups()
+        if start == "*":
+            text = "*"
+        else:
+            text = str(int(start)) + (f"-{int(end)}" if end else (f"-{hi}" if step else ""))
+        out.append(text + (f"/{int(step)}" if step else ""))
+    return ",".join(out)
+
+
+def local_zone(zone):
+    """True when `zone` (UTC, Europe/Lisbon) is this machine's own time zone."""
+    here = os.path.realpath("/etc/localtime")
+    return here.endswith("/" + zone) or (zone == "UTC" and here.endswith(("/UTC", "/Etc/UTC", "/UCT"))) or zone in time.tzname
+
+
+def calendar_to_cron(spec):
+    """A normalized OnCalendar as a Cron (minute precision), or None when it has no cron form
+    (a year, the last day `~`, a foreign time zone): its previous run is then not judged."""
+    s = spec.strip()
+    zone = re.search(r"\s+(UTC|[A-Za-z_]+/[A-Za-z_/+-]+)$", s)
+    if zone:
+        if not local_zone(zone.group(1)):
+            return None
+        s = s[:zone.start()]
+    m = re.fullmatch(r"(?:(\S+)\s+)?\*-([^-\s]+)-([^-\s]+)\s+([^:\s]+):([^:\s]+)(?::\S+)?", s)
+    if not m:
+        return None
+    dows, month, day, hour, minute = m.groups()
+    fields = [_cron_list(minute, 0, 59), _cron_list(hour, 0, 23), _cron_list(day, 1, 31), _cron_list(month, 1, 12)]
+    if dows:
+        dow = ",".join(p.replace("..", "-") for p in dows.lower().split(","))
+        if not re.fullmatch(r"[a-z,-]+", dow):
+            return None
+    else:
+        dow = "*"
+    if None in fields:
+        return None
+    try:
+        return Cron(" ".join(fields + [dow]))
+    except (CronError, ValueError):
+        return None
+
+
+def parse_show(text):
+    """`systemctl show a b` output -> [{key: value}], one per unit, in order."""
+    units, cur = [], {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                units.append(cur)
+                cur = {}
+            continue
+        k, sep, v = line.partition("=")
+        if sep:
+            # A timer with several OnCalendar/On*Sec lists one TimersCalendar/TimersMonotonic line each.
+            cur[k] = f"{cur[k]}\n{v}" if k in cur else v
+    if cur:
+        units.append(cur)
+    return units
+
+
+def stamp(value):
+    """`@1798379926` (--timestamp=unix) or a µs number -> unix seconds, else None."""
+    v = (value or "").strip()
+    if v.startswith("@") and v[1:].replace(".", "", 1).isdigit():
+        return int(float(v[1:])) or None
+    if v.isdigit():
+        n = int(v)
+        return n // 1_000_000 if n > 10**12 else (n or None)
+    return None
+
+
+def calendar_intervals(specs):
+    """{spec: longest gap between its next runs in seconds}, from one systemd-analyze call."""
+    specs = sorted(set(specs))
+    if not specs or not shutil.which("systemd-analyze"):
+        return {}
+    code, out, _ = run(["systemd-analyze", "calendar", "--iterations=5", *specs], timeout=15)
+    if code != 0 and not out:
+        return {}
+    result, cur, runs = {}, None, []
+
+    def close():
+        if cur is not None and len(runs) >= 2:
+            result[cur] = int(max(b - a for a, b in zip(runs, runs[1:])))
+
+    for line in out.splitlines():
+        m = re.match(r"^\s*Original form:\s*(.*)$", line)
+        if m:
+            close()
+            cur, runs = m.group(1).strip(), []
+            continue
+        m = re.match(r"^\s*\(in UTC\):\s*\w+\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC", line)
+        if m:
+            runs.append(dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp())
+    close()
+    return result
+
+
+def timer_names(user, errors):
+    """[(timer, service, next, last)] from list-timers (JSON when systemd has it)."""
+    base = ["systemctl", "--user"] if user else ["systemctl"]
+    code, out, err = run([*base, "list-timers", "--all", "--no-pager", "-o", "json"])
+    if code == 0 and out.strip().startswith("["):
+        try:
+            return [(t["unit"], t.get("activates"), stamp(str(t.get("next") or "")), stamp(str(t.get("last") or "")))
+                    for t in json.loads(out) if t.get("unit")]
+        except (ValueError, KeyError, TypeError):
+            pass
+    code, out, err = run([*base, "list-timers", "--all", "--no-pager", "--no-legend", "--plain"])
+    if code != 0:
+        if code != 127:
+            errors.append(f"{' '.join(base)} list-timers: {(err or out).strip()[:120]}")
+        return []
+    rows = []
+    for line in out.splitlines():
+        m = re.search(r"(\S+\.timer)\s+(\S+)\s*$", line)
+        if m:
+            rows.append((m.group(1), m.group(2), None, None))
+    return rows
+
+
+TIMER_PROPS = ("Id,Description,FragmentPath,DropInPaths,Unit,TimersCalendar,TimersMonotonic,NextElapseUSecRealtime,"
+               "LastTriggerUSec,ActiveState,UnitFileState,ActiveEnterTimestamp,RandomizedDelayUSec,AccuracyUSec")
+SERVICE_PROPS = "Id,Description,FragmentPath,DropInPaths,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState,ExecStart"
+
+
+def exec_program(value):
+    """The program a service's ExecStart runs (`{ path=… ; argv[]=… ; … }`), as program_words gives it."""
+    m = re.search(r"argv\[\]=(.*?)\s;\s", value or "")
+    if m:
+        return program_words(m.group(1))
+    m = re.search(r"path=(\S+)", value or "")
+    return _name(m.group(1)) if m else None
+
+
+def show(base, names, props):
+    if not names:
+        return {}
+    code, out, _ = run([*base, "show", "--no-pager", "--timestamp=unix", "-p", props, *names], timeout=30)
+    if code != 0 and not out:
+        code, out, _ = run([*base, "show", "--no-pager", "-p", props, *names], timeout=30)
+    units = parse_show(out)
+    return {u.get("Id"): u for u in units if u.get("Id")}
+
+
+def unit_file_tags(*units):
+    tags = {}
+    for u in units:
+        if not u:
+            continue
+        paths = [u.get("FragmentPath") or ""] + (u.get("DropInPaths") or "").split()
+        for p in paths:
+            if p:
+                tags.update(unit_tags(read(p)))
+    return tags
+
+
+def timer_jobs(now, user, errors):
+    base = ["systemctl", "--user"] if user else ["systemctl"]
+    rows = timer_names(user, errors)
+    if not rows:
+        return []
+    timers = show(base, [r[0] for r in rows], TIMER_PROPS)
+    services = show(base, sorted({(timers.get(r[0], {}).get("Unit") or r[1]) for r in rows if (timers.get(r[0], {}).get("Unit") or r[1])}), SERVICE_PROPS)
+    calendars = {}
+    for r in rows:
+        calendars[r[0]] = re.findall(r"OnCalendar=(.*?)\s*;", timers.get(r[0], {}).get("TimersCalendar", ""))
+    intervals = calendar_intervals([c for cs in calendars.values() for c in cs])
+    # A unit a package put in /etc (a distribution's own, like Omarchy's) is the system's too.
+    etc = sorted({t.get("FragmentPath") for t in timers.values() if (t.get("FragmentPath") or "").startswith("/etc/")})
+    owners = package_owners(etc) or {}
+    boot = boot_time()
+    jobs = []
+    for name, activates, nxt, last in rows:
+        t = timers.get(name, {})
+        svc_name = t.get("Unit") or activates
+        s = services.get(svc_name, {})
+        frag = t.get("FragmentPath") or ""
+        system = frag.startswith(SYSTEM_PREFIXES) or frag in owners
+        tags = unit_file_tags(s, t)  # the timer's tags win over its service's
+        words, interval = [], None
+        for spec in calendars[name]:
+            words.append(calendar_words(spec))
+            if spec in intervals:
+                interval = max(interval or 0, intervals[spec])
+        monotonic = monotonic_specs(t.get("TimersMonotonic", ""))
+        repeats = any(k in ("OnUnitActive", "OnUnitInactive") for k, _ in monotonic)
+        for kind, value in monotonic:
+            secs = parse_duration(value)
+            if secs is None:
+                words.append(f"{kind}Sec={value}")
+            elif kind in ("OnUnitActive", "OnUnitInactive"):
+                words.append({60: "every minute", 3600: "hourly", 86400: "daily"}.get(int(secs), f"every {duration_words(secs)}"))
+                interval = max(interval or 0, int(secs))
+            elif repeats:
+                continue  # "every 5 min" says it; the first run after boot is a detail
+            elif kind in ("OnBoot", "OnStartup"):
+                words.append(f"{duration_words(secs)} after boot" if secs else "at boot")
+            else:
+                words.append(f"{duration_words(secs)} after {kind[2:].lower()}")
+        nxt = nxt or stamp(t.get("NextElapseUSecRealtime"))
+        last = last or stamp(t.get("LastTriggerUSec"))
+        # The run that should have happened last: runs before the timer started, its file
+        # changed or the machine booted are not judged, nor calendars with no cron form.
+        grace = TIMER_GRACE + (parse_duration(t.get("RandomizedDelayUSec")) or 0) + (parse_duration(t.get("AccuracyUSec")) or 0)
+        since = max(x for x in (boot, stamp(t.get("ActiveEnterTimestamp")), mtime(frag or None), 0) if x is not None)
+        due = None
+        if t.get("ActiveState", "active") == "active":
+            crons = [calendar_to_cron(c) for c in calendars[name]]
+            if crons and None not in crons:
+                due = max((d for d in (due_run(c, now, int(grace), since) for c in crons) if d), default=None)
+            for kind, value in monotonic:
+                secs = parse_duration(value)
+                if kind in ("OnUnitActive", "OnUnitInactive") and secs and last:
+                    d = int(last + secs)
+                    if d <= now - grace and d > since:
+                        due = max(due or 0, d)
+        exit_at = stamp(s.get("ExecMainExitTimestamp"))
+        code = s.get("ExecMainStatus")
+        exit_code = int(code) if (code or "").lstrip("-").isdigit() else None
+        res = s.get("Result")
+        if s.get("ActiveState") in ("activating", "active", "reloading") and svc_name and svc_name.endswith(".service"):
+            result = "running"
+        elif s.get("ActiveState") == "failed" or (res and res != "success"):
+            result = "failed"
+        elif exit_at:
+            result = "ok" if not exit_code else "failed"
+        else:
+            result = None
+        desc = s.get("Description") or t.get("Description")
+        if desc and desc == svc_name:
+            desc = None
+        program = exec_program((s.get("ExecStart") or "").split("\n")[0])
+        what, what_from = (tags["what"], "tag") if tags.get("what") else (
+            (desc, "description") if desc else ((program, "program") if program else (name.rsplit(".", 1)[0], "unit")))
+        jobs.append(finish({
+            "id": f"timer:{'user' if user else 'system'}:{name}",
+            "kind": "timer",
+            "scope": "user" if user else "system",
+            "source": frag or None,
+            "unit": name,
+            "service": svc_name,
+            "user": getpass.getuser() if user else "root",
+            "system": system,
+            "package": owners.get(frag),
+            "what": what,
+            "what_from": what_from,
+            "description": desc,
+            "program": program,
+            "schedule": "; ".join(calendars[name] + [f"{k}Sec={v}" for k, v in monotonic]) or None,
+            "every": " + ".join(words) or "no schedule",
+            "interval_s": interval,
+            "next": nxt,
+            "last": last,
+            "due": due,
+            "last_known": True,
+            "result": result,
+            "result_text": res if res and res != "success" else None,
+            "exit_code": exit_code if exit_at or result == "failed" else None,
+            "active": t.get("ActiveState"),
+            "card": tags.get("card"),
+            "agent": tags.get("agent"),
+        }, now))
+    return jobs
+
+
+# ---------- assembly ----------
+
+
+SECRET_FIELDS = ("what", "comment", "description", "program", "card_raw", "agent")
+
+
+def finish(job, now):
+    """Masks secrets and adds `tagged` and `missed`: a run was `due` (the last scheduled time,
+    past its grace, after the job appeared) and no run at or after it was seen."""
+    if job.get("card") and not CARD_RE.match(job["card"]):
+        job["card_raw"], job["card"] = job["card"], None
+    for key in SECRET_FIELDS:
+        if isinstance(job.get(key), str):
+            job[key] = redact(job[key])
+    job["tagged"] = bool(job.get("card") or job.get("agent"))
+    due, last = job.get("due"), job.get("last")
+    missed = False
+    if due and job.get("last_known") and job.get("active") in (None, "active"):
+        missed = last is None or last < due - SLACK
+    job["missed"] = missed
+    job["failed"] = job.get("result") == "failed"
+    return job
+
+
+def collect(now=None):
+    now = int(now or time.time())
+    errors = []
+    jobs = []
+    for part in (lambda: cron_jobs(now, errors), lambda: timer_jobs(now, False, errors), lambda: timer_jobs(now, True, errors)):
+        try:
+            jobs.extend(part())
+        except Exception as exc:  # one broken source must not hide the others
+            errors.append(f"{type(exc).__name__}: {exc}"[:200])
+    local = time.localtime(now)
+    return {
+        "v": V,
+        "host": socket.gethostname(),
+        "user": getpass.getuser(),
+        "now": now,
+        "tz": time.strftime("%Z", local),
+        "utc_offset": local.tm_gmtoff,
+        "jobs": jobs,
+        "errors": errors,
+    }
+
+
+def main(argv):
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0
+    doc = collect()
+    json.dump(doc, sys.stdout, indent=2 if "--pretty" in argv else None, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
