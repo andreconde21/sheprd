@@ -2,7 +2,7 @@
 // the app sees (this one and the ones reached through herdr-core), read-only.
 // One section per machine; a row per job: what it does, its schedule in words,
 // next run, last run and result (red when it failed, amber "missed" when it has
-// not run for more than twice its interval), and the card and agent from its
+// missed its last scheduled run), and the card and agent from its
 // `sheprd:` tag (herdr-app/CONTRACT.md). The operating system's own jobs stay
 // hidden until "show system jobs" is on.
 // Data: `schedules` (herdr-app/bin/schedules) on each machine, when the window
@@ -80,26 +80,31 @@ export default class SheprdSchedules extends View {
     cx.spawn(async (cx) => {
       try {
         const list = machines().filter((m) => m.layout !== "unavailable");
-        const got = await Promise.all(list.map(async (m) => {
+        const keys = new Set(list.map((m) => m.name ?? "local"));
+        // Machines that went away drop out; the others keep their last answer until the new one.
+        this.byMachine = Object.fromEntries(Object.entries(this.byMachine).filter(([k]) => keys.has(k)));
+        this.errors = Object.fromEntries(Object.entries(this.errors).filter(([k]) => keys.has(k)));
+        // Each machine shows as soon as it answers: one that hangs doesn't hold the others back.
+        await Promise.all(list.map(async (m) => {
           const key = m.name ?? "local";
           const r = await collect(m.name);
+          let doc = null;
+          let err = null;
           if (r && r.code === 0) {
             try {
-              const doc = JSON.parse(r.stdout);
-              if (doc && Array.isArray(doc.jobs)) return [key, doc, null];
-            } catch { /* below */ }
-            return [key, null, "unreadable answer"];
+              doc = JSON.parse(r.stdout);
+              if (!doc || !Array.isArray(doc.jobs)) { doc = null; err = "unreadable answer"; }
+            } catch { err = "unreadable answer"; }
+          } else {
+            err = failure(r);
           }
-          return [key, null, failure(r)];
+          const byMachine = { ...this.byMachine };
+          const errors = { ...this.errors };
+          if (doc) { byMachine[key] = doc; delete errors[key]; } else { delete byMachine[key]; errors[key] = err; }
+          this.byMachine = byMachine;
+          this.errors = errors;
+          cx.notify();
         }));
-        const next = {};
-        const errors = {};
-        for (const [key, doc, err] of got) {
-          if (doc) next[key] = doc;
-          else errors[key] = err;
-        }
-        this.byMachine = next;
-        this.errors = errors;
         this.loadedAt = Date.now();
       } finally {
         this.loading = false;
@@ -191,7 +196,9 @@ export default class SheprdSchedules extends View {
 
   render(cx) {
     const t = theme();
-    const keys = Object.keys(this.byMachine);
+    // In the app's machine order, whichever answered first.
+    const order = machines().map((m) => m.name ?? "local");
+    const keys = Object.keys(this.byMachine).sort((a, b) => order.indexOf(a) - order.indexOf(b));
     const toggle = h_flex().id("system").gap(6).items_center().text_size(11.5).cursor_pointer()
       .text_color(this.showSystem ? t.foreground : t.dim).hover((s) => s.text_color(t.foreground))
       .on_click((_e, cx) => { this.showSystem = !this.showSystem; store("showSystem", this.showSystem ? "1" : "0"); cx.notify(); })

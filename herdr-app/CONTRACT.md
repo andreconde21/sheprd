@@ -322,9 +322,9 @@ Commented-out entries are not jobs.
       "source": "crontab -l", "line": 4, "user": "root",
       "system": false, "package": null,
       "what": "nightly db backup", "what_from": "tag", "comment": null,
-      "command": "/usr/local/bin/db-backup >> /var/log/db.log 2>&1",
+      "command": "PGPASSWORD=… /usr/local/bin/db-backup >> /var/log/db.log 2>&1",
       "schedule": "0 3 * * *", "every": "daily 03:00", "interval_s": 86400,
-      "next": 1798426800, "last": 1798340401, "last_known": true,
+      "next": 1798426800, "last": 1798340401, "due": 1798340400, "last_known": true,
       "result": null, "exit_code": null,
       "card": "HZ-123", "agent": "infra-ops", "tagged": true,
       "missed": false, "failed": false },
@@ -335,7 +335,7 @@ Commented-out entries are not jobs.
       "what": "Daily off-site snapshot of Cockpit", "what_from": "description",
       "description": "Daily off-site snapshot of Cockpit", "command": null,
       "schedule": "*-*-* 13:00:00", "every": "daily 13:00", "interval_s": 86400,
-      "next": 1798462800, "last": 1798376400, "last_known": true,
+      "next": 1798462800, "last": 1798376400, "due": 1798376400, "last_known": true,
       "result": "failed", "result_text": "exit-code", "exit_code": 1, "active": "active",
       "card": null, "agent": null, "tagged": false, "missed": false, "failed": true }
   ],
@@ -346,7 +346,7 @@ Commented-out entries are not jobs.
 - Times are unix seconds (`next`/`last` null when unknown). `every` is the
   schedule in plain words in the machine's own time zone (`tz`,
   `utc_offset`), or the expression itself when it has no simple wording.
-  `interval_s` is the longest gap between upcoming runs.
+  `interval_s` is the longest gap between upcoming runs (informational).
 - `what`, in this order: the tag's `what`, a cron comment line right above
   the entry (its first clause; `#Ansible: name` gives `name`), the unit's (or
   service's) Description, the command shortened. `what_from` says which:
@@ -363,12 +363,27 @@ Commented-out entries are not jobs.
   does not log exit codes. Its `last` comes from cron's journal
   (`CRON[…]: (user) CMD (command)`, the last 50 hours) when `journalctl` can
   read it (`last_known`).
-- `missed`: no run for more than twice `interval_s`. A cron job missing from
-  its journal counts when twice its interval fits in those 50 hours; unknown
-  is never missed.
+- `due`: the last time the job should have run: the latest scheduled time at
+  least a grace period ago (cron 3 min; timers 15 min plus their
+  RandomizedDelaySec and AccuracySec) and after the job could have run (boot,
+  the crontab or unit file's last change, the timer's start; for a cron job
+  never seen, the start of the 50-hour journal window). Cron uses its own
+  evaluator; a timer's calendar is turned into the same form (no year, no `~`,
+  only this machine's time zone) and `OnUnitActiveSec`-style timers use
+  `last` + the period. null when none was due or it can't be told.
+- `missed`: a run was `due` and no run at or after it (within a minute) was
+  seen. Never for inactive timers, nor when `last_known` is false. Cron's
+  journal commands are compared with whitespace collapsed.
 - `failed` is `result == "failed"`. Clients show failed rows red, missed rows
   amber, and put both first.
 - `errors`: sources that could not be read (one line each); the rest still come.
+- Secrets never leave the machine: `what`, `command`, `comment`,
+  `description` and `agent` are masked by the collector (`…`): `NAME=value`
+  anywhere (NAME stays), `-p<password>`, `--password`/`--token`/`--secret…`/
+  `--api-key` with `=` or a space, `user:password@` in URLs,
+  `Authorization`/`Cookie`/`X-…-Key|Token` header values, `Bearer|Basic|Token
+  <x>`, Kuma's `/api/push/<token>`, and 24+ character blobs of letters and
+  digits (hex, base64).
 
 ### The tag: who made a job
 

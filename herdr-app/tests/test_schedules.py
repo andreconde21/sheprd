@@ -179,21 +179,82 @@ class SystemdTests(unittest.TestCase):
         self.assertIsNone(sch.stamp("n/a"))
 
 
+class RedactTests(unittest.TestCase):
+    def test_secrets_are_masked(self):
+        cases = {
+            "export TOKEN=abc123 && run.sh": "export TOKEN=… && run.sh",
+            "/usr/bin/env TOKEN=abc /opt/x.py": "/usr/bin/env TOKEN=… /opt/x.py",
+            "mysqldump -uroot -pHunter2 db": "mysqldump -uroot -p… db",
+            'curl -H "Authorization: Bearer sk-abc" https://x': 'curl -H "Authorization: …" https://x',
+            "curl -H 'X-Api-Key: k1' https://x": "curl -H 'X-Api-Key: …' https://x",
+            "tool --oauth Bearer abc.def": "tool --oauth Bearer …",
+            "tool --password hunter2 --password=hunter3": "tool --password … --password=…",
+            "tool --token=t0k --secret-key 's p'": "tool --token=… --secret-key …",
+            "curl https://bob:pw@example.com/x": "curl https://bob:…@example.com/x",
+            "curl 'https://x/y?token=abc&key=k2'": "curl 'https://x/y?token=…&key=…'",
+            "curl https://uptime.x/api/push/RtXr0vMLqQ?status=up": "curl https://uptime.x/api/push/…?status=…",
+            "run 0123456789abcdef0123456789abcdef": "run …",
+            "run QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Ng==": "run …",
+        }
+        for raw, masked in cases.items():
+            self.assertEqual(sch.redact(raw), masked, raw)
+
+    def test_plain_commands_stay(self):
+        for raw in ("/opt/projectstasks-agents/_agents/dispatcher.sh --config /opt/x.yml", "mkdir -p /tmp/x", "ssh -p 22 host"):
+            self.assertEqual(sch.redact(raw), raw)
+
+    def test_finish_masks_every_text_field(self):
+        j = sch.finish({"kind": "cron", "what": "PASS=x run", "command": "a -pS3cret", "comment": "uses Bearer abc", "description": None}, 0)
+        self.assertEqual((j["what"], j["command"], j["comment"]), ("PASS=… run", "a -p…", "uses Bearer …"))
+
+    def test_short_command_of_a_redacted_command(self):
+        self.assertEqual(sch.short_command(sch.redact("export TOKEN=abc123 && run.sh")), "run.sh")
+        self.assertEqual(sch.short_command(sch.redact("/usr/bin/env TOKEN=abc /opt/x.py")), "x.py")
+
+
 class MissedTests(unittest.TestCase):
     def job(self, **kw):
-        base = {"kind": "timer", "interval_s": 3600, "last": None, "last_known": True, "result": None, "card": None, "agent": None}
+        base = {"kind": "timer", "last": None, "due": None, "last_known": True, "result": None, "card": None, "agent": None}
         return sch.finish({**base, **kw}, 100000)
 
-    def test_missed_after_twice_the_interval(self):
-        self.assertFalse(self.job(last=100000 - 7000)["missed"])
-        self.assertTrue(self.job(last=100000 - 7300)["missed"])
-        self.assertFalse(self.job(last=None)["missed"], "a timer that never ran is not missed")
-        self.assertFalse(self.job(interval_s=None, last=1)["missed"])
+    def test_missed_when_the_due_run_was_not_seen(self):
+        self.assertFalse(self.job(due=90000, last=90010)["missed"])
+        self.assertFalse(self.job(due=90000, last=89990)["missed"], "within a minute of the due time")
+        self.assertTrue(self.job(due=90000, last=80000)["missed"])
+        self.assertTrue(self.job(due=90000, last=None)["missed"])
+        self.assertFalse(self.job(due=None, last=1)["missed"], "nothing due: never missed")
+        self.assertFalse(self.job(due=90000, last=None, last_known=False)["missed"], "no journal: unknown")
+        self.assertFalse(self.job(due=90000, last=80000, active="inactive")["missed"], "inactive timers are not judged")
 
-    def test_cron_absent_from_its_journal(self):
-        self.assertTrue(self.job(kind="cron", last=None)["missed"])
-        self.assertFalse(self.job(kind="cron", last=None, interval_s=7 * 86400)["missed"], "older than the journal window")
-        self.assertFalse(self.job(kind="cron", last=None, last_known=False)["missed"], "no journal: unknown")
+    def test_due_run_skips_weekends_and_before_the_job_appeared(self):
+        now = int(dt.datetime(2026, 12, 26, 12, 0).timestamp())  # a Saturday
+        office = sch.Cron("*/15 9-17 * * 1-5")
+        friday_run = int(dt.datetime(2026, 12, 25, 17, 45).timestamp())
+        self.assertEqual(sch.due_run(office, now, 180, None), friday_run)
+        self.assertFalse(self.job(due=sch.due_run(office, now, 180, None), last=friday_run)["missed"])
+        daily = sch.Cron("0 3 * * *")
+        self.assertIsNone(sch.due_run(daily, now, 180, int(dt.datetime(2026, 12, 26, 4).timestamp())), "booted after 03:00")
+        self.assertEqual(sch.due_run(daily, now, 180, None), int(dt.datetime(2026, 12, 26, 3).timestamp()))
+
+    def test_previous_cron_run(self):
+        c = sch.Cron("0 9 1 * mon")
+        self.assertEqual(c.prev_before(dt.datetime(2026, 12, 27, 14, 2)), dt.datetime(2026, 12, 21, 9, 0))
+        self.assertEqual(sch.Cron("*/30 * * * *").prev_before(dt.datetime(2026, 12, 27, 14, 30)), dt.datetime(2026, 12, 27, 14, 30))
+        self.assertIsNone(sch.Cron("@reboot").prev_before(dt.datetime(2026, 12, 27)))
+
+    def test_calendar_to_cron(self):
+        cases = {
+            "*-*-* 03:00:00": "0 3 * * *", "*-*-* *:00/15:00": "0-59/15 * * * *", "*-*-* 00/6:00:00": "0 0-23/6 * * *",
+            "Mon..Fri *-*-* 09:00:00": "0 9 * * mon-fri", "Sat,Sun *-*-* 10:30:00": "30 10 * * sat,sun",
+            "*-*-01 06:00:00": "0 6 1 * *", "*-*-* 04,10,16:20:00": "20 4,10,16 * * *",
+        }
+        for spec, expr in cases.items():
+            self.assertEqual(sch.calendar_to_cron(spec).expr, expr, spec)
+        for spec in ("2027-01-06 21:00:00", "*-*~01 03:00:00", "*-*-* 03:00:00 Asia/Nowhere_Land", "weekly"):
+            self.assertIsNone(sch.calendar_to_cron(spec), spec)
+
+    def test_journal_whitespace_matches(self):
+        self.assertEqual(sch.squash("  [ -x /usr/lib/php/sessionclean ]  &&   x\t"), "[ -x /usr/lib/php/sessionclean ] && x")
 
     def test_tagged_and_bad_card(self):
         j = self.job(card="not a card", agent=None)
@@ -224,6 +285,13 @@ class CollectTests(unittest.TestCase):
         with open(self.unit, "w") as f:
             f.write("[Unit]\nDescription=t\nX-Sheprd-Card=SHE-20\nX-Sheprd-What=sheprd backup\n[Timer]\nOnCalendar=*-*-* 00/6:00:00\n")
         self.now = int(dt.datetime(2026, 12, 27, 14, 2).timestamp())
+        old = self.now - 30 * 86400
+        for root, _dirs, files in os.walk(d):
+            for name in files:
+                os.utime(os.path.join(root, name), (old, old))
+        p = unittest.mock.patch.object(sch, "boot_time", lambda: old)
+        p.start()
+        self.addCleanup(p.stop)
         for name, value in (("CRON_D", os.path.join(d, "cron.d")), ("ETC_CRONTAB", os.path.join(d, "crontab")), ("SPOOLS", ())):
             p = unittest.mock.patch.object(sch, name, value)
             p.start()
@@ -232,30 +300,31 @@ class CollectTests(unittest.TestCase):
     def fake_run(self, argv, timeout=20):
         cmd = " ".join(argv)
         if argv[:2] == ["crontab", "-l"]:
-            return 0, "# sheprd: card=SHE-1 agent=dev\n*/30 * * * * /usr/local/bin/sync.sh\n0 3 * * * /bin/fail.sh\n", ""
+            return 0, "# sheprd: card=SHE-1 agent=dev\n*/30 * * * * /usr/local/bin/sync.sh\n0 3 * * * /bin/fail.sh\n09,39 *  * * *  [ -x /bin/x ]  &&  /bin/php-clean\n", ""
         if argv[0] == "dpkg":
             return 1, f"sysstat: {self.tmp.name}/cron.d/sysstat\n", f"dpkg-query: no path found matching pattern {self.tmp.name}/cron.d/mine\n"
         if argv[0] == "journalctl":
-            return 0, f"{self.now - 120}.5 host CRON[1]: (tester) CMD (/usr/local/bin/sync.sh)\n", ""
+            return 0, (f"{self.now - 120}.5 host CRON[1]: (tester) CMD (/usr/local/bin/sync.sh)\n"
+                       f"{self.now - 1380}.5 host CRON[2]: (tester) CMD (  [ -x /bin/x ]  &&  /bin/php-clean)\n"), ""
         if "list-timers" in cmd and "--user" in argv:
             return 0, "[]", ""
         if "list-timers" in cmd:
             return 0, json.dumps([
-                {"unit": "backup.timer", "activates": "backup.service", "next": (self.now + 3600) * 10**6, "last": (self.now - 3 * 3600) * 10**6},
+                {"unit": "backup.timer", "activates": "backup.service", "next": (self.now + 3600) * 10**6, "last": (self.now - 3600) * 10**6},
                 {"unit": "fstrim.timer", "activates": "fstrim.service", "next": None, "last": (self.now - 30 * 86400) * 10**6},
             ]), ""
         if "show" in argv and "TimersCalendar" in cmd:
             return 0, (f"Id=backup.timer\nDescription=t\nFragmentPath={self.unit}\nDropInPaths=\nUnit=backup.service\n"
                        "TimersCalendar={ OnCalendar=*-*-* 00/6:00:00 ; next_elapse=@1 }\nActiveState=active\n\n"
                        "Id=fstrim.timer\nDescription=Discard unused blocks once a week\nFragmentPath=/usr/lib/systemd/system/fstrim.timer\n"
-                       "Unit=fstrim.service\nTimersCalendar={ OnCalendar=weekly ; next_elapse=@1 }\n"), ""
+                       "Unit=fstrim.service\nTimersCalendar={ OnCalendar=Mon *-*-* 00:00:00 ; next_elapse=@1 }\n"), ""
         if "show" in argv:
             return 0, ("Id=backup.service\nDescription=Backup\nResult=exit-code\nExecMainStatus=2\nExecMainExitTimestamp=@5\nActiveState=failed\n\n"
                        "Id=fstrim.service\nDescription=Discard unused blocks on filesystems from /etc/fstab\nResult=success\n"
                        "ExecMainStatus=0\nExecMainExitTimestamp=@6\nActiveState=inactive\n"), ""
         if argv[0] == "systemd-analyze":
             return 0, ("  Original form: *-*-* 00/6:00:00\n    (in UTC): Sun 2026-12-27 18:00:00 UTC\n"
-                       "    (in UTC): Mon 2026-12-28 00:00:00 UTC\n  Original form: weekly\n"
+                       "    (in UTC): Mon 2026-12-28 00:00:00 UTC\n  Original form: Mon *-*-* 00:00:00\n"
                        "    (in UTC): Mon 2026-12-28 00:00:00 UTC\n    (in UTC): Mon 2027-01-04 00:00:00 UTC\n"), ""
         return 127, "", "not found"
 
@@ -279,6 +348,7 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(sync["next"], int(dt.datetime(2026, 12, 27, 14, 30).timestamp()))
         fail = jobs["fail.sh"]
         self.assertTrue(fail["missed"], "a daily job absent from two days of cron's journal")
+        self.assertFalse(jobs["php-clean"]["missed"], "the journal's extra whitespace still matches")
         self.assertFalse(fail["tagged"])
 
         self.assertTrue(jobs["debian-sa1 1 1"]["system"])
@@ -295,7 +365,7 @@ class CollectTests(unittest.TestCase):
         self.assertFalse(backup["system"])
         fstrim = jobs["Discard unused blocks on filesystems from /etc/fstab"]
         self.assertTrue(fstrim["system"])
-        self.assertEqual((fstrim["result"], fstrim["every"]), ("ok", "weekly"))
+        self.assertEqual((fstrim["result"], fstrim["every"]), ("ok", "weekly Mon 00:00"))
         self.assertTrue(fstrim["missed"], "last ran 30 days ago, weekly")
 
     def test_known_system_names_without_a_package_manager(self):
