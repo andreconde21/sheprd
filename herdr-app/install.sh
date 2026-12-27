@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs sheprd's pieces for the Herdr app (herdr-app + herdr-core):
 #   cards                      -> ~/.local/bin/cards (every machine with agents)
+#   schedules                  -> ~/.local/bin/schedules (read-only cron/timer collector for the Schedules window)
 #   hc-inbox + hc wrapper      -> ~/.local/bin, plus Stop/SessionStart hooks in ~/.claude/settings.json
 #                                 (agent messages delivered in the background, not typed)
-#   mods/sheprd-sidebar, -panel, -messages, -doc, -chrome, -tabs, -leader -> ~/.config/herdr-app/mods/ (the machine running the app)
+#   mods/sheprd-sidebar, -panel, -messages, -doc, -chrome, -tabs, -leader, -schedules -> ~/.config/herdr-app/mods/ (the machine running the app)
 #   layouts/sheprd.json         -> ~/.config/herdr-app/layouts/
 #
 #   ./install.sh               everything (run on the machine with the app)
@@ -46,6 +47,9 @@ if [ -d /usr/local/bin ] && [ -w /usr/local/bin ] && { [ ! -e /usr/local/bin/car
   ln -sfn "$HOME/.local/bin/cards" /usr/local/bin/cards
   echo "  /usr/local/bin/cards -> $HOME/.local/bin/cards"
 fi
+# The Schedules window runs this on every machine it shows (read-only: it never edits a job).
+chmod +x "$here/bin/schedules"
+place "$here/bin/schedules" "$HOME/.local/bin/schedules"
 # Agent messages in the background (hc-inbox): `hc send` to a Claude agent goes to its inbox,
 # not its prompt box. The wrapper replaces ~/.local/bin/hc only when that is herdr-core's own
 # symlink (or already our wrapper); `hc update` may put the symlink back: rerun this then.
@@ -98,6 +102,7 @@ if ! $cards_only; then
   place "$here/mods/sheprd-chrome" "$app/mods/sheprd-chrome"
   place "$here/mods/sheprd-tabs" "$app/mods/sheprd-tabs"
   place "$here/mods/sheprd-leader" "$app/mods/sheprd-leader"
+  place "$here/mods/sheprd-schedules" "$app/mods/sheprd-schedules"
   # ctrl+space opens the leader (sheprd's prefix), unless the key is already bound.
   python3 - "$app/keys.json" <<'PY'
 import json, os, shutil, sys
@@ -127,6 +132,7 @@ PY
     herdr-app check "$app/mods/sheprd-chrome"
     herdr-app check "$app/mods/sheprd-tabs"
     herdr-app check "$app/mods/sheprd-leader"
+    herdr-app check "$app/mods/sheprd-schedules"
   fi
   echo "Switch to it: ctrl-shift-l cycles layouts, or: herdr-app do layout.switch '{\"name\":\"sheprd\"}'"
 fi
