@@ -119,18 +119,42 @@ MAILTO=""
         self.assertEqual(sch.comment_words("Shared folder cleanup: archive items idle >7d"), "Shared folder cleanup")
         self.assertIsNone(sch.comment_words(None))
 
-    def test_short_command(self):
+    def test_program_words(self):
         cases = {
-            "cd /root/P/Conductore-Lite && git pull --quiet 2>/dev/null && curl -fsS x": "git pull --quiet",
-            "/usr/bin/flock -n /tmp/l.lock /root/tools/run-sync-v2.sh --apply --silent >> /var/log/x 2>&1": "run-sync-v2.sh --apply --silent",
+            "python3 /opt/ci-credentials/check_expiry.py --x": "check_expiry.py",
+            "curl -u a:b https://x/y": "curl x",
+            "cd /opt/a && ./run.sh": "run.sh",
+            "cd /root/P/Conductore-Lite && git pull --quiet 2>/dev/null && curl -fsS x": "git",
+            "/usr/bin/flock -n /tmp/l.lock /root/tools/run-sync-v2.sh --apply --silent >> /var/log/x 2>&1": "run-sync-v2.sh",
             "MAX_DAYS=7 /usr/local/bin/reap-mosh >/dev/null 2>&1": "reap-mosh",
             "/usr/bin/python3 /root/Shared/decisions-sync.py >> /root/x.log 2>&1": "decisions-sync.py",
-            "[ $(df --output=pcent / | tail -1) -ge 88 ] && docker image prune -a -f": "docker image prune -a -f",
+            "[ $(df --output=pcent / | tail -1) -ge 88 ] && docker image prune -a -f": "docker",
+            "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }": "run-parts",
+            "[ -x /usr/lib/php/sessionclean ] && if [ ! -d /run/systemd/system ]; then /usr/lib/php/sessionclean; fi": "sessionclean",
+            "sudo -u bob -p prompt nice -n 5 timeout 30s /opt/job.sh --k v": "job.sh",
+            "/usr/bin/env A=1 TOKEN=abc /opt/x.py": "x.py",
+            "export TOKEN=abc123 && run.sh": "run.sh",
+            'bash -c "cd /x && ./y.sh --secret s"': "y.sh",
+            "python3 -m http.server 8000": "http.server",
+            "command -v debian-sa1 > /dev/null && debian-sa1 1 1": "debian-sa1",
+            "setpriv --reuid=1000 --clear-groups node /srv/app/worker.js": "worker.js",
+            'curl -fsS "https://admin:pw@up.example.com/api/push/t0k?status=up"': "curl up.example.com",
         }
-        for command, short in cases.items():
-            self.assertEqual(sch.short_command(command), short, command)
-        self.assertTrue(sch.short_command("test -x /a || { cd / && run-parts /etc/cron.daily; }"))
-        self.assertLessEqual(len(sch.short_command("/x " + "a" * 200)), 60)
+        for command, words in cases.items():
+            self.assertEqual(sch.program_words(command), words, command)
+
+    def test_program_words_never_shows_arguments(self):
+        # Secrets in arguments the redaction patterns can't know: only the program comes out.
+        leaks = {
+            "curl -u admin:pw https://h/x": "curl h",
+            "curl --user admin:pw https://h/x": "curl h",
+            "sshpass -p pw ssh host": "sshpass",
+            "redis-cli -a pw ping": "redis-cli",
+            "x -t pw": "x",
+            "mysql -p'x y' db": "mysql",
+        }
+        for command, words in leaks.items():
+            self.assertEqual(sch.program_words(command), words, command)
 
     def test_parse_tag(self):
         self.assertEqual(sch.parse_tag('card=HZ-1 agent=ops what="a b" other=z'), {"card": "HZ-1", "agent": "ops", "what": "a b"})
@@ -204,12 +228,17 @@ class RedactTests(unittest.TestCase):
             self.assertEqual(sch.redact(raw), raw)
 
     def test_finish_masks_every_text_field(self):
-        j = sch.finish({"kind": "cron", "what": "PASS=x run", "command": "a -pS3cret", "comment": "uses Bearer abc", "description": None}, 0)
-        self.assertEqual((j["what"], j["command"], j["comment"]), ("PASS=… run", "a -p…", "uses Bearer …"))
+        j = sch.finish({"kind": "cron", "what": "PASS=x run", "description": "a -pS3cret", "comment": "uses Bearer abc"}, 0)
+        self.assertEqual((j["what"], j["description"], j["comment"]), ("PASS=… run", "a -p…", "uses Bearer …"))
 
-    def test_short_command_of_a_redacted_command(self):
-        self.assertEqual(sch.short_command(sch.redact("export TOKEN=abc123 && run.sh")), "run.sh")
-        self.assertEqual(sch.short_command(sch.redact("/usr/bin/env TOKEN=abc /opt/x.py")), "x.py")
+    def test_prose_secrets(self):
+        cases = {
+            "db password: hunter2": "db password: …", "the token abc123 here": "the token … here",
+            "secret is sauce": "secret is …", "pwd=x": "pwd=…",
+            "Hourly secret scrub of transcripts": "Hourly secret scrub of transcripts", "tokens rotate weekly": "tokens rotate weekly",
+        }
+        for raw, masked in cases.items():
+            self.assertEqual(sch.redact(raw), masked, raw)
 
 
 class MissedTests(unittest.TestCase):
@@ -292,7 +321,15 @@ class CollectTests(unittest.TestCase):
         p = unittest.mock.patch.object(sch, "boot_time", lambda: old)
         p.start()
         self.addCleanup(p.stop)
-        for name, value in (("CRON_D", os.path.join(d, "cron.d")), ("ETC_CRONTAB", os.path.join(d, "crontab")), ("SPOOLS", ())):
+        os.makedirs(os.path.join(d, "spool"))
+        with open(os.path.join(d, "spool", "tester"), "w") as f:
+            f.write("(the user's own crontab: read through crontab -l)\n")
+        os.utime(os.path.join(d, "spool", "tester"), (old, old))
+        self.seen = os.path.join(d, "cache", "sheprd", "schedules-seen.json")
+        p = unittest.mock.patch.object(sch, "seen_path", lambda: self.seen)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, value in (("CRON_D", os.path.join(d, "cron.d")), ("ETC_CRONTAB", os.path.join(d, "crontab")), ("SPOOLS", (os.path.join(d, "spool"),))):
             p = unittest.mock.patch.object(sch, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -300,7 +337,7 @@ class CollectTests(unittest.TestCase):
     def fake_run(self, argv, timeout=20):
         cmd = " ".join(argv)
         if argv[:2] == ["crontab", "-l"]:
-            return 0, "# sheprd: card=SHE-1 agent=dev\n*/30 * * * * /usr/local/bin/sync.sh\n0 3 * * * /bin/fail.sh\n09,39 *  * * *  [ -x /bin/x ]  &&  /bin/php-clean\n", ""
+            return 0, "# sheprd: card=SHE-1 agent=dev\n*/30 * * * * /usr/local/bin/sync.sh\n0 3 * * * /bin/fail.sh\n0 3 * * 1 /bin/weekly.sh\n*/5 * * * * curl -u admin:SENTINEL1 https://h.example/x\n*/5 * * * * mysqldump -pSENTINEL2 --password SENTINEL3 db | gzip > /x\n09,39 *  * * *  [ -x /bin/x ]  &&  /bin/php-clean\n", ""
         if argv[0] == "dpkg":
             return 1, f"sysstat: {self.tmp.name}/cron.d/sysstat\n", f"dpkg-query: no path found matching pattern {self.tmp.name}/cron.d/mine\n"
         if argv[0] == "journalctl":
@@ -319,7 +356,7 @@ class CollectTests(unittest.TestCase):
                        "Id=fstrim.timer\nDescription=Discard unused blocks once a week\nFragmentPath=/usr/lib/systemd/system/fstrim.timer\n"
                        "Unit=fstrim.service\nTimersCalendar={ OnCalendar=Mon *-*-* 00:00:00 ; next_elapse=@1 }\n"), ""
         if "show" in argv:
-            return 0, ("Id=backup.service\nDescription=Backup\nResult=exit-code\nExecMainStatus=2\nExecMainExitTimestamp=@5\nActiveState=failed\n\n"
+            return 0, ("Id=backup.service\nDescription=Backup\nExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/backup/run.py --key SENTINEL4 ; ignore_errors=no ; start_time=[n/a] }\nResult=exit-code\nExecMainStatus=2\nExecMainExitTimestamp=@5\nActiveState=failed\n\n"
                        "Id=fstrim.service\nDescription=Discard unused blocks on filesystems from /etc/fstab\nResult=success\n"
                        "ExecMainStatus=0\nExecMainExitTimestamp=@6\nActiveState=inactive\n"), ""
         if argv[0] == "systemd-analyze":
@@ -339,7 +376,8 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(doc["v"], 1)
         self.assertEqual(doc["errors"], [])
         jobs = {j["what"]: j for j in doc["jobs"]}
-        self.assertNotIn("nope", " ".join(j["command"] or "" for j in doc["jobs"]), "cron skips dotted cron.d names")
+        self.assertNotIn("nope", jobs, "cron skips dotted cron.d names")
+        self.assertNotIn("command", doc["jobs"][0])
 
         sync = jobs["sync.sh"]
         self.assertEqual((sync["card"], sync["agent"], sync["tagged"], sync["every"]), ("SHE-1", "dev", True, "every 30 min"))
@@ -348,20 +386,23 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(sync["next"], int(dt.datetime(2026, 12, 27, 14, 30).timestamp()))
         fail = jobs["fail.sh"]
         self.assertTrue(fail["missed"], "a daily job absent from two days of cron's journal")
+        self.assertFalse(jobs["weekly.sh"]["missed"], "its due run (Monday) is before the journal window: unknown")
+        self.assertIsNone(jobs["weekly.sh"]["due"])
         self.assertFalse(jobs["php-clean"]["missed"], "the journal's extra whitespace still matches")
         self.assertFalse(fail["tagged"])
 
-        self.assertTrue(jobs["debian-sa1 1 1"]["system"])
-        self.assertEqual(jobs["debian-sa1 1 1"]["package"], "sysstat")
+        self.assertTrue(jobs["debian-sa1"]["system"])
+        self.assertEqual(jobs["debian-sa1"]["package"], "sysstat")
         mine = jobs["refresh.sh"]
         self.assertFalse(mine["system"])
         self.assertEqual((mine["user"], mine["card"], mine["every"]), ("root", "HZ-9", "daily 04:30"))
-        self.assertTrue(jobs["run-parts --report /etc/cron.hourly"]["system"])
+        self.assertTrue(jobs["run-parts"]["system"])
 
         backup = jobs["sheprd backup"]
         self.assertEqual((backup["card"], backup["what_from"], backup["every"]), ("SHE-20", "tag", "every 6 h"))
         self.assertEqual((backup["result"], backup["exit_code"], backup["failed"]), ("failed", 2, True))
         self.assertEqual(backup["interval_s"], 6 * 3600)
+        self.assertEqual(backup["program"], "run.py")
         self.assertFalse(backup["system"])
         fstrim = jobs["Discard unused blocks on filesystems from /etc/fstab"]
         self.assertTrue(fstrim["system"])
@@ -373,15 +414,41 @@ class CollectTests(unittest.TestCase):
         with unittest.mock.patch.object(sch, "run", self.fake_run), unittest.mock.patch.object(sch.shutil, "which", which), \
                 unittest.mock.patch.object(sch.getpass, "getuser", lambda: "tester"):
             jobs = {j["what"]: j for j in sch.cron_jobs(self.now, [])}
-        self.assertTrue(jobs["debian-sa1 1 1"]["system"])
-        self.assertIsNone(jobs["debian-sa1 1 1"]["package"])
+        self.assertTrue(jobs["debian-sa1"]["system"])
+        self.assertIsNone(jobs["debian-sa1"]["package"])
         self.assertFalse(jobs["refresh.sh"]["system"])
         self.assertFalse(jobs["sync.sh"]["last_known"], "no journalctl: last runs unknown")
         self.assertFalse(jobs["fail.sh"]["missed"])
 
+    def test_no_argument_reaches_the_json(self):
+        text = json.dumps(self.collect())
+        for n in range(1, 5):
+            self.assertNotIn(f"SENTINEL{n}", text)
+        for word in ("admin", "--password", "/var/log", "gzip"):
+            self.assertNotIn(word, text)
+        self.assertIn("curl h.example", text)
+
+    def test_entries_count_from_when_they_were_first_seen(self):
+        self.assertTrue({j["what"]: j for j in self.collect()["jobs"]}["fail.sh"]["missed"], "first run: from the file's change")
+        self.assertTrue(os.path.exists(self.seen))
+        with open(self.seen) as f:
+            self.assertNotIn("fail.sh", f.read(), "hashes, no command text")
+        self.assertTrue({j["what"]: j for j in self.collect()["jobs"]}["fail.sh"]["missed"], "still first seen 30 days ago")
+        # A new entry in a crontab that already had a state file: first seen now, not judged yet.
+        orig = self.fake_run
+
+        def with_new(argv, timeout=20):
+            code, out, err = orig(argv, timeout)
+            return (code, out + "0 2 * * * /bin/new.sh\n", err) if argv[:2] == ["crontab", "-l"] else (code, out, err)
+        self.fake_run = with_new
+        new = {j["what"]: j for j in self.collect()["jobs"]}["new.sh"]
+        self.assertFalse(new["missed"])
+        self.assertIsNone(new["due"])
+
     def test_runs_as_a_script(self):
         # The panel and `ssh host 'python3 -' < schedules` run it for real: it must print one JSON object.
-        out = subprocess.run([sys.executable, BIN], capture_output=True, text=True, timeout=60)
+        env = {**os.environ, "XDG_CACHE_HOME": os.path.join(self.tmp.name, "xdg")}
+        out = subprocess.run([sys.executable, BIN], capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
         doc = json.loads(out.stdout)
         self.assertEqual(doc["v"], 1)

@@ -303,7 +303,9 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
 
 Not a herdr-core document: `herdr-app/bin/schedules` (installed to
 `~/.local/bin/schedules`, also with `--cards-only`) prints one JSON object on
-stdout and writes nothing. The `sheprd-schedules` window runs it on each
+stdout. Its only write is `~/.cache/sheprd/schedules-seen.json` (or under
+`$XDG_CACHE_HOME`): when each crontab entry was first seen, keyed by a hash of
+the entry, no command text. The `sheprd-schedules` window runs it on each
 machine with `exec(…, { on })`, when it opens and every 5 minutes while open.
 It needs only python3 (`ssh host 'python3 -' < schedules` works too).
 
@@ -322,7 +324,7 @@ Commented-out entries are not jobs.
       "source": "crontab -l", "line": 4, "user": "root",
       "system": false, "package": null,
       "what": "nightly db backup", "what_from": "tag", "comment": null,
-      "command": "PGPASSWORD=… /usr/local/bin/db-backup >> /var/log/db.log 2>&1",
+      "program": "db-backup",
       "schedule": "0 3 * * *", "every": "daily 03:00", "interval_s": 86400,
       "next": 1798426800, "last": 1798340401, "due": 1798340400, "last_known": true,
       "result": null, "exit_code": null,
@@ -333,7 +335,7 @@ Commented-out entries are not jobs.
       "unit": "cockpit-backup.timer", "service": "cockpit-backup.service",
       "user": "a", "system": false, "package": null,
       "what": "Daily off-site snapshot of Cockpit", "what_from": "description",
-      "description": "Daily off-site snapshot of Cockpit", "command": null,
+      "description": "Daily off-site snapshot of Cockpit", "program": "cockpit-backup.sh",
       "schedule": "*-*-* 13:00:00", "every": "daily 13:00", "interval_s": 86400,
       "next": 1798462800, "last": 1798376400, "due": 1798376400, "last_known": true,
       "result": "failed", "result_text": "exit-code", "exit_code": 1, "active": "active",
@@ -349,8 +351,15 @@ Commented-out entries are not jobs.
   `interval_s` is the longest gap between upcoming runs (informational).
 - `what`, in this order: the tag's `what`, a cron comment line right above
   the entry (its first clause; `#Ansible: name` gives `name`), the unit's (or
-  service's) Description, the command shortened. `what_from` says which:
-  `tag` | `comment` | `description` | `command` | `unit`.
+  service's) Description, the program. `what_from` says which:
+  `tag` | `comment` | `description` | `program` | `unit`.
+- `program`: what the job runs, as a name only: the first program's basename,
+  or for an interpreter or wrapper (sh, bash, python3, node, env, sudo,
+  setpriv, nice, ionice, timeout, flock, a leading `cd …&&`) the script or
+  program after it (`python3 /opt/x/check.py --k v` → `check.py`); `curl` and
+  `wget` add the URL's host (`curl -u a:b https://h/p` → `curl h`). For a
+  timer, from its service's ExecStart. Commands and their arguments are never
+  in the JSON.
 - `system`: the operating system's own job, hidden by default. A unit file
   under `/usr/lib`, `/lib` or `/usr/share`, or under `/etc` and owned by a
   package; a `cron.d` file a package owns (`dpkg -S`, else `pacman -Qo`, else
@@ -365,9 +374,10 @@ Commented-out entries are not jobs.
   read it (`last_known`).
 - `due`: the last time the job should have run: the latest scheduled time at
   least a grace period ago (cron 3 min; timers 15 min plus their
-  RandomizedDelaySec and AccuracySec) and after the job could have run (boot,
-  the crontab or unit file's last change, the timer's start; for a cron job
-  never seen, the start of the 50-hour journal window). Cron uses its own
+  RandomizedDelaySec and AccuracySec) and after the job could have run (boot;
+  for cron, when the entry was first seen, which on the collector's first run
+  is its file's last change; for a timer, its start or its unit file's change;
+  for a cron job never seen in the journal, the start of the 50-hour window). Cron uses its own
   evaluator; a timer's calendar is turned into the same form (no year, no `~`,
   only this machine's time zone) and `OnUnitActiveSec`-style timers use
   `last` + the period. null when none was due or it can't be told.
@@ -377,8 +387,10 @@ Commented-out entries are not jobs.
 - `failed` is `result == "failed"`. Clients show failed rows red, missed rows
   amber, and put both first.
 - `errors`: sources that could not be read (one line each); the rest still come.
-- Secrets never leave the machine: `what`, `command`, `comment`,
-  `description` and `agent` are masked by the collector (`…`): `NAME=value`
+- Secrets: arguments never leave the machine (see `program`). As a second net,
+  `what`, `program`, `comment`, `description` and `agent` are masked by the
+  collector (`…`): `password`/`passwd`/`pwd`/`secret`/`token` followed by a
+  value (after `:`, `=` or "is", or one with digits or symbols), `NAME=value`
   anywhere (NAME stays), `-p<password>`, `--password`/`--token`/`--secret…`/
   `--api-key` with `=` or a space, `user:password@` in URLs,
   `Authorization`/`Cookie`/`X-…-Key|Token` header values, `Bearer|Basic|Token

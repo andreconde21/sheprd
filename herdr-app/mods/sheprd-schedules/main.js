@@ -148,7 +148,8 @@ export default class SheprdSchedules extends View {
     const last = this.last(t, j, now);
     const dot = j.failed ? t.ansi1 : j.missed ? t.ansi3 : j.result === "running" ? t.working : t.done;
     const detail = [
-      j.command ?? j.unit,
+      j.unit ?? null,
+      j.program ? `runs ${j.program}` : null,
       j.schedule ? `schedule: ${j.schedule}` : null,
       j.source ? `from ${j.source}${j.line ? `:${j.line}` : ""}` : null,
       j.user ? `runs as ${j.user}` : null,

@@ -27,6 +27,8 @@ import socket
 import subprocess
 import sys
 import time
+import hashlib
+import urllib.parse
 
 V = 1
 CRON_D = "/etc/cron.d"
@@ -103,7 +105,21 @@ def redact(text):
     out = BLOB.sub(lambda m: MASK if re.search(r"\d", m.group()) and re.search(r"[A-Za-z]", m.group()) else m.group(), text)
     for pattern, repl in REDACTIONS:
         out = pattern.sub(repl, out)
-    return out
+    return PROSE.sub(_prose, out)
+
+
+# "password: x", "token=x", "secret is x", "pwd x1!": the word stays, the value goes. A plain word
+# after it without a separator ("secret scrub") is prose, not a value.
+PROSE = re.compile(r"\b(passwords?|passwd|pwd|secrets?|tokens?)\b(\s*[:=]\s*|\s+is\s+|\s+)([^\s,;)]+)", re.I)
+
+
+def _prose(m):
+    word, sep, value = m.groups()
+    if value.startswith(MASK):
+        return m.group(0)
+    if ":" in sep or "=" in sep or " is " in f" {sep.strip()} " or re.search(r"[\d\W_]", value):
+        return f"{word}{sep}{MASK}"
+    return m.group(0)
 
 
 def squash(text):
@@ -407,44 +423,130 @@ def comment_words(comment):
     return c[:80] or None
 
 
-REDIRECT = re.compile(r"^\d*[<>]{1,2}&?\S*$|^&>\S*$")
+# Programs that run another program: what follows them (after their options) is the job.
+RUNNERS = {"env", "sudo", "doas", "setpriv", "nice", "ionice", "timeout", "flock", "nohup", "exec",
+           "stdbuf", "chrt", "taskset", "chronic", "unbuffer", "time", "xargs", "runuser", "su", "command", "builtin"}
+# Interpreters: what follows them is the script they run.
+INTERPRETERS = {"sh", "bash", "dash", "zsh", "ksh", "python", "python3", "node", "deno", "bun", "perl",
+                "ruby", "php", "lua", "Rscript", "pwsh", "uv", "uvx"}
+# Options that take a value as the next word, per program (the value is skipped, never shown).
+VALUE_OPTS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u"}, "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}, "stdbuf": {"-i", "-o", "-e"},
+    "chrt": {"-p"}, "taskset": {"-p"}, "runuser": {"-u", "-g", "-G", "-l"}, "su": {"-c", "-s", "-g", "-G"},
+    "python": {"-W", "-X"}, "python3": {"-W", "-X"}, "node": {"-r", "--require"}, "uv": {"--with", "--python", "-p"},
+}
+SHELL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "(", ")", "time"}
+SKIP_SEGMENTS = {"cd", "test", "[", "[[", "true", "false", ":", "export", "set", "umask", "source", ".", "exit", "sleep", "unset"}
+SCRIPT_EXT = re.compile(r"\.(py|sh|bash|js|mjs|cjs|ts|rb|pl|php|lua|R|ps1)$")
 
 
-def short_command(command):
-    """`cd X && /usr/bin/flock -n L /path/run.sh --apply >> log 2>&1` -> `run.sh --apply`."""
-    segments = re.split(r"\s*(?:&&|\|\||;)\s*", command)
-    for seg in segments:
-        try:
-            words = shlex.split(seg, posix=True)
-        except ValueError:
-            words = seg.split()
-        while words and ENV_LINE.match(words[0]):
-            words = words[1:]
-        if not words or words[0] in ("cd", "test", "[", "[[", "true", ":", "export") or words[0].startswith("["):
-            continue
-        if os.path.basename(words[0]) == "flock":
-            words = words[1:]
-            while words and words[0].startswith("-"):
-                words = words[2:] if words[0] in ("-w", "--timeout", "-E", "--conflict-exit-code") else words[1:]
-            words = words[1:]  # the lock file
-        if os.path.basename(words[0] if words else "") in ("python3", "python", "bash", "sh", "env", "nice", "ionice", "timeout"):
-            head = os.path.basename(words[0])
-            words = words[1:]
-            if head == "timeout" and words:
-                words = words[1:]
-            while words and (words[0].startswith("-") or ENV_LINE.match(words[0])):
-                words = words[1:]
-        kept = []
-        for w in words:
-            if w in ("|", ">", ">>", "2>&1") or REDIRECT.match(w):
+def _name(word):
+    """A word as a bare file name: its basename, nothing but name characters."""
+    return re.sub(r"[^\w.+-]", "", os.path.basename(word.rstrip("/")))[:48]
+
+
+def _host(words):
+    for w in words:
+        if "://" in w:
+            try:
+                return urllib.parse.urlsplit(w).hostname
+            except ValueError:
+                return None
+    return None
+
+
+def _program(words, depth=0):
+    """The job's program from one command's words: never its arguments."""
+    while words and (ENV_LINE.match(words[0]) or words[0] in SHELL_WORDS):
+        words = words[1:]
+    if not words or depth > 6:
+        return None
+    head = _name(words[0])
+    rest = words[1:]
+    if head in RUNNERS or head in INTERPRETERS:
+        takes = VALUE_OPTS.get(head, set())
+        if head in ("sh", "bash", "dash", "zsh", "ksh", "su") and "-c" in rest:
+            inner = rest[rest.index("-c") + 1:]
+            return program_words(inner[0], depth + 1) if inner else head
+        if head in ("python", "python3") and "-m" in rest:
+            i = rest.index("-m")
+            return _name(rest[i + 1]) if i + 1 < len(rest) else head
+        if head in ("python", "python3", "node", "perl", "ruby", "php", "deno", "bun") and any(a in ("-c", "-e", "-E", "eval") for a in rest[:1]):
+            return head
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                i += 1
                 break
-            kept.append(w)
-        if not kept:
+            if a.startswith("-"):
+                i += 2 if a in takes else 1
+                continue
+            if head == "env" and ENV_LINE.match(a):
+                i += 1
+                continue
+            break
+        rest = rest[i:]
+        if head == "timeout" and rest:
+            rest = rest[1:]  # the duration
+        if head == "flock" and rest:
+            rest = rest[1:]  # the lock file
+            if rest and rest[0] in ("-c", "--command"):
+                return program_words(rest[1], depth + 1) if len(rest) > 1 else head
+        if not rest:
+            return head
+        if head in INTERPRETERS and head not in ("uv", "uvx"):
+            return _name(rest[0]) or head
+        if head in ("uv", "uvx") and rest[0] == "run":
+            rest = rest[1:]
+        return _program(rest, depth + 1) or head
+    if head in ("curl", "wget"):
+        host = _host(rest)
+        return f"{head} {host}" if host else head
+    return head or None
+
+
+def _segments(command):
+    """The command's simple commands as word lists, split at `&&`, `||`, `;`, `|`, `(`, `)`
+    outside quotes."""
+    try:
+        # Command substitutions are not the job (`[ $(df …) -ge 88 ] && docker …`).
+        command = re.sub(r"\$\([^()]*\)|`[^`]*`", "X", command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    out, cur = [], []
+    for tok in tokens:
+        if tok and set(tok) <= set("&|;()\n"):
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    out.append(cur)
+    return [w for w in out if w]
+
+
+def program_words(command, depth=0):
+    """What a command runs, as a name and nothing more: the first program's basename, or the
+    script an interpreter or wrapper runs (`python3 /opt/x/check.py --k v` -> `check.py`,
+    `cd /a && ./run.sh` -> `run.sh`, `curl -u a:b https://h/p` -> `curl h`). Arguments never
+    come out, so no secret in them can."""
+    for words in _segments(command or ""):
+        while words and (ENV_LINE.match(words[0]) or words[0] in SHELL_WORDS):
+            words = words[1:]
+        if not words or words[0] in SKIP_SEGMENTS or words[0].startswith("["):
             continue
-        kept[0] = os.path.basename(kept[0])
-        text = " ".join(kept)
-        return text if len(text) <= 60 else text[:59] + "…"
-    return command[:60]
+        if words[0] in ("command", "type", "which", "hash") and (words[0] != "command" or words[1:2] in (["-v"], ["-V"])):
+            continue  # a check that a program exists, not the job
+        name = _program(words, depth)
+        if name:
+            return name
+    return None
 
 
 def package_owners(paths):
@@ -510,6 +612,57 @@ def mtime(path):
         return None
 
 
+def seen_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "sheprd", "schedules-seen.json")
+
+
+SEEN_KEEP = 30 * 86400
+
+
+class Seen:
+    """When each crontab entry was first seen, so a run due before it existed is not "missed".
+    The collector's only write: ~/.cache/sheprd/schedules-seen.json, keyed by a hash of the entry
+    (no command text on disk). An entry absent from an existing file is new (first seen now); with
+    no file yet, an entry counts from its file's last change."""
+
+    def __init__(self, path, now):
+        self.path, self.now = path, now
+        self.fresh = False
+        self.seen = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            self.seen = {k: v for k, v in (doc.get("seen") or {}).items()
+                         if isinstance(v, list) and len(v) == 2 and now - v[1] < SEEN_KEEP}
+        except FileNotFoundError:
+            self.fresh = True
+        except (OSError, ValueError, AttributeError):
+            self.seen = {}
+
+    @staticmethod
+    def key(*parts):
+        return hashlib.sha256("\0".join(str(p) for p in parts).encode()).hexdigest()[:20]
+
+    def first(self, key, fallback):
+        if key in self.seen:
+            self.seen[key][1] = self.now
+            return self.seen[key][0]
+        first = fallback if self.fresh and fallback else self.now
+        self.seen[key] = [first, self.now]
+        return first
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "seen": self.seen}, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass  # read-only home: entries count from now on every run, never "missed" early
+
+
 def due_run(cron, now, grace, since):
     """The last time `cron` should have fired, at least `grace` seconds ago and after `since`
     (when the job, its file or the machine appeared), as unix seconds; None when none was due."""
@@ -565,6 +718,7 @@ def cron_jobs(now, errors):
         sources.append((path, text, True, None, path))
 
     last_runs = cron_last_runs(errors)
+    seen = Seen(seen_path(), now)
     journal_from = now - JOURNAL_HOURS * 3600
     boot = boot_time()
     local_now = dt.datetime.fromtimestamp(now)
@@ -589,13 +743,15 @@ def cron_jobs(now, errors):
             last = None
             if last_runs is not None:
                 last = last_runs.get((who, squash(e["command"])))
-            # Runs due before the file changed, the machine booted or the journal starts can't be judged.
+            # Runs due before the entry appeared, the machine booted or the journal starts can't be judged.
             changed = mtime(file) if file else (mtime(source) if source != "crontab -l" else mtime(own_spool))
-            since = max(x for x in (changed, boot, journal_from if last is None else None, 0) if x is not None)
+            first = seen.first(Seen.key(source, who, e["schedule"], e["command"]), changed)
+            since = max(x for x in (first, boot, journal_from if last is None else None, 0) if x is not None)
             due = due_run(cron, now, CRON_GRACE, since) if last_runs is not None else None
             tag = e["tag"]
+            program = program_words(e["command"])
             what, what_from = (tag.get("what"), "tag") if tag.get("what") else (
-                (comment_words(e["comment"]), "comment") if comment_words(e["comment"]) else (short_command(redact(e["command"])), "command"))
+                (comment_words(e["comment"]), "comment") if comment_words(e["comment"]) else (program or "?", "program"))
             jobs.append(finish({
                 "id": f"cron:{source}:{e['line']}",
                 "kind": "cron",
@@ -608,7 +764,7 @@ def cron_jobs(now, errors):
                 "what": what,
                 "what_from": what_from,
                 "comment": e["comment"],
-                "command": e["command"],
+                "program": program,
                 "due": due,
                 "schedule": e["schedule"],
                 "every": cron.words() if cron else e["schedule"],
@@ -621,6 +777,7 @@ def cron_jobs(now, errors):
                 "card": tag.get("card"),
                 "agent": tag.get("agent"),
             }, now))
+    seen.save()
     return jobs
 
 
@@ -849,7 +1006,16 @@ def timer_names(user, errors):
 
 TIMER_PROPS = ("Id,Description,FragmentPath,DropInPaths,Unit,TimersCalendar,TimersMonotonic,NextElapseUSecRealtime,"
                "LastTriggerUSec,ActiveState,UnitFileState,ActiveEnterTimestamp,RandomizedDelayUSec,AccuracyUSec")
-SERVICE_PROPS = "Id,Description,FragmentPath,DropInPaths,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState"
+SERVICE_PROPS = "Id,Description,FragmentPath,DropInPaths,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState,ExecStart"
+
+
+def exec_program(value):
+    """The program a service's ExecStart runs (`{ path=… ; argv[]=… ; … }`), as program_words gives it."""
+    m = re.search(r"argv\[\]=(.*?)\s;\s", value or "")
+    if m:
+        return program_words(m.group(1))
+    m = re.search(r"path=(\S+)", value or "")
+    return _name(m.group(1)) if m else None
 
 
 def show(base, names, props):
@@ -949,7 +1115,9 @@ def timer_jobs(now, user, errors):
         desc = s.get("Description") or t.get("Description")
         if desc and desc == svc_name:
             desc = None
-        what, what_from = (tags["what"], "tag") if tags.get("what") else ((desc, "description") if desc else (name.rsplit(".", 1)[0], "unit"))
+        program = exec_program((s.get("ExecStart") or "").split("\n")[0])
+        what, what_from = (tags["what"], "tag") if tags.get("what") else (
+            (desc, "description") if desc else ((program, "program") if program else (name.rsplit(".", 1)[0], "unit")))
         jobs.append(finish({
             "id": f"timer:{'user' if user else 'system'}:{name}",
             "kind": "timer",
@@ -963,7 +1131,7 @@ def timer_jobs(now, user, errors):
             "what": what,
             "what_from": what_from,
             "description": desc,
-            "command": None,
+            "program": program,
             "schedule": "; ".join(calendars[name] + [f"{k}Sec={v}" for k, v in monotonic]) or None,
             "every": " + ".join(words) or "no schedule",
             "interval_s": interval,
@@ -984,7 +1152,7 @@ def timer_jobs(now, user, errors):
 # ---------- assembly ----------
 
 
-SECRET_FIELDS = ("what", "comment", "command", "description", "card_raw", "agent")
+SECRET_FIELDS = ("what", "comment", "description", "program", "card_raw", "agent")
 
 
 def finish(job, now):
