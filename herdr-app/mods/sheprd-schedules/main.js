@@ -8,7 +8,7 @@
 // Data: `schedules` (herdr-app/bin/schedules) on each machine, when the window
 // opens and every 5 minutes while it is open. Opened by the clock in sheprd-chrome.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { machines, theme, exec, props, closeOverlay, checking, window } from "herdr";
 
@@ -211,7 +211,7 @@ export default class SheprdSchedules extends View {
       .child(div().text_size(11).text_color(t.dim).child(this.loading ? "loading…" : this.loadedAt ? `as of ${new Date(this.loadedAt).toTimeString().slice(0, 5)}` : ""))
       .child(div().flex_1())
       .child(toggle)
-      .child(this.button(t, "refresh", "⟳", (cx) => { this.load(cx); cx.notify(); }, "Read the schedules again"))
+      .child(this.button(t, "refresh", svg("mods/sheprd-chrome/refresh.svg").size(13), (cx) => { this.load(cx); cx.notify(); }, "Read the schedules again"))
       .child(this.button(t, "close", "✕", () => closeOverlay(props()?.overlay)));
     const errors = Object.entries(this.errors);
     const body = v_flex().gap(4)
