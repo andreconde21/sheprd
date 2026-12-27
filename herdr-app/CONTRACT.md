@@ -169,6 +169,15 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   no longer marked means nothing. Being a chief is not being `marked`: in a
   filtered view a shown chief's fold opens its whole team, and folded it still
   shows the members in that filter. Missing means no teams.
+- Terminal labels `sheprd.<host>.project` (`-`: Other on purpose) and
+  `sheprd.<host>.chief`, `<host>` being the stamping sidebar's hostname
+  (lowercase, other characters as `-`): the sidebar stamps every live agent
+  with where it shows it, clears one only on a move, leaving a team or
+  unmarking a chief, and reads its own back for an agent the document does
+  not place: a space opened again with a new id, a relaunch in
+  its own space. `cards resume`/`bring-back` copy all labels and the `team` CLI
+  copies `sheprd.*` on a relaunch; it also sets `sheprd.team`, and an unplaced
+  agent joins a placed teammate's project.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the
@@ -272,6 +281,15 @@ the app runs on (the hub), like sheprd's `sidebar.toml`.
   no longer marked means nothing. Being a chief is not being `marked`: in a
   filtered view a shown chief's fold opens its whole team, and folded it still
   shows the members in that filter. Missing means no teams.
+- Terminal labels `sheprd.<host>.project` (`-`: Other on purpose) and
+  `sheprd.<host>.chief`, `<host>` being the stamping sidebar's hostname
+  (lowercase, other characters as `-`): the sidebar stamps every live agent
+  with where it shows it, clears one only on a move, leaving a team or
+  unmarking a chief, and reads its own back for an agent the document does
+  not place: a space opened again with a new id, a relaunch in
+  its own space. `cards resume`/`bring-back` copy all labels and the `team` CLI
+  copies `sheprd.*` on a relaunch; it also sets `sheprd.team`, and an unplaced
+  agent joins a placed teammate's project.
 - Marks follow sheprd's: `unread` clears on focus; `dismissed` is
   `<address>@<seq>` and lapses when the agent's `seq` moves on; `kept` stays in
   the active view; `marked` is the user's own flag on an agent (★), shown by the
