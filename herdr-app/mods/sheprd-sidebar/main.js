@@ -121,6 +121,26 @@ function labelPlaces(rows, base, labelsOf, me, projects, chiefs) {
   }
   return out;
 }
+// A terminal spawned with a chief's labels (sheprd.<host>.chief, the spawner's
+// `hc label`) joins that chief's team in the document, so it shows in the
+// chief's project even when its space belongs to another (SHE-100035). Only
+// while new (ADOPT_MS from its birth, or from first sight after this sidebar
+// started when the birth is unknown): later a label is the sidebar's own
+// stamp, and the document wins, so a move on another computer is not undone.
+// Chiefs, members already in a team and labels naming no current chief are
+// left alone. Returns [id, chief] pairs to join.
+const ADOPT_MS = 120000;
+const isNewTerminal = (born, first, from, now) => (born != null ? now - born < ADOPT_MS : first != null && first > from && now - first < ADOPT_MS);
+function labelAdoptions(rows, labelsOf, me, chiefs, team, isNew) {
+  if (!me) return [];
+  const out = [];
+  for (const r of rows) {
+    if (r.highlighted || r.offloaded || r.closed || team[r.id] || !isNew(r)) continue;
+    const chief = (labelsOf(r) ?? {})[labelKey(me, "chief")];
+    if (chief && chief !== r.id && chiefs.has(chief)) out.push([r.id, chief]);
+  }
+  return out;
+}
 // teams:end
 function toggleChief(id, address) {
   const was = marks().highlighted.some((k) => k === id || k === address);
@@ -1173,6 +1193,8 @@ export default class SheprdSidebar extends View {
     }
     for (const [address, want] of this.labelWant ?? []) {
       if (labelPending.has(address)) continue;
+      // A new terminal keeps its spawner's labels until they are read (labelAdoptions).
+      if (this.isNew(address, Date.now())) continue;
       const now = have.get(address);
       if (!now) continue; // not seen with its labels yet: nothing to compare
       const diff = Object.entries(want).filter(([k, v]) => (now[k] ?? "") !== v);
@@ -1257,6 +1279,7 @@ export default class SheprdSidebar extends View {
     const ts = terminals();
     // Only terminals that come with labels: without, nothing is compared.
     this.termLabels = new Map(ts.filter((x) => x.labels).map((x) => [x.address, x.labels]));
+    this.termBorn = new Map(ts.filter((x) => typeof x.created_ms === "number").map((x) => [x.address, x.created_ms]));
     setShared("sheprd.labels.seen", [ts.length, this.termLabels.size]); // checked on the device (SHE-100033)
     if (this.loading) return;
     this.loading = true;
@@ -1597,6 +1620,11 @@ export default class SheprdSidebar extends View {
   // counts from now, anything else from its tab's last change if the app saw
   // one, else unknown (0). Returns the agents never seen before, once the
   // sidebar has seen any (so a fresh install doesn't count everyone as new).
+  // A terminal born (or, birth unknown, first seen) under ADOPT_MS ago.
+  isNew(address, now) {
+    return isNewTerminal(this.termBorn?.get(address), this.changed?.[address]?.first, this.sightedFrom ?? Infinity, now);
+  }
+
   track(list, now) {
     let dirty = false;
     const fresh = [];
@@ -2178,6 +2206,7 @@ export default class SheprdSidebar extends View {
     const v = view();
     const all = agents();
     const fresh = this.track(all, now);
+    this.sightedFrom ??= now; // agents first seen in the first render are not new (isNew)
     // A new agent started while showing Marked is marked, so it stays in view.
     if (v.filter === "marked" && fresh.length) {
       saveMarks((x) => ({ ...x, marked: [...x.marked, ...fresh.filter((a) => !x.marked.includes(a))] }));
@@ -2281,7 +2310,7 @@ export default class SheprdSidebar extends View {
       return (x, y) => (at.get(x.a.address) ?? 1e9) - (at.get(y.a.address) ?? 1e9) || fixed(x, y);
     };
     // A team member sits in its chief's project, wherever its own space is.
-    const team = teamMap(m);
+    const team = { ...teamMap(m) };
     const basePlace = (r) => projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project ?? r.closed?.project;
     // A row the document doesn't place keeps its project and chief from its
     // labels (SHE-100033): a reopen in a new space changes nothing.
@@ -2290,6 +2319,12 @@ export default class SheprdSidebar extends View {
     const labelsOf = (r) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels
       : { ...(termLabels.get(r.a.address) ?? {}), ...(labelPending.get(r.a.address)?.kv ?? {}) });
     const chiefIds = new Set([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => r.id));
+    // A new terminal its spawner labelled with a chief joins that team (SHE-100035).
+    const joins = shared("sheprd.view") == null ? [] : labelAdoptions(rows, labelsOf, me, chiefIds, team, (r) => this.isNew(r.a.address, now));
+    if (joins.length) {
+      saveMarks((x) => joins.reduce((y, [id, chief]) => teamJoined(y, chief, [id]), x));
+      for (const [id, chief] of joins) team[id] = chief;
+    }
     const placed_ = labelPlaces([...rows, ...ghosts], basePlace, labelsOf, me, new Set(v.projects.map((x) => x.name)), chiefIds);
     for (const [id, x] of placed_) if (x.mate && !x.chief && chiefIds.has(team[x.mate])) x.chief = team[x.mate];
     const placeOf = (r) => placed_.get(r.id)?.project;

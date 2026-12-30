@@ -1535,6 +1535,48 @@ return Object.fromEntries([...out].map(([k, v]) => [k, [v.project, v.chief]]));"
         # desk was moved to Other on purpose; a new teammate takes fin's project and chief.
         self.assertEqual(out, {"fin": ["Ops", "t38"], "desk": [None, None], "new": ["Ops", "t38"]})
 
+    def test_a_new_terminal_labelled_with_a_chief_joins_its_team_whatever_its_space(self):
+        out = self.run_js("""
+const L = { "sheprd.fw.project": "Maintenances", "sheprd.fw.chief": "dev/mnt-chief" };
+const rows = [
+  { id: "dev/mnt-tmp-vtm", labels: L, fresh: true },                      // spawned into a Cockpit space: joins
+  { id: "dev/old", labels: L, fresh: false },                             // labels the sidebar stamped long ago: document wins
+  { id: "dev/placed", labels: L, fresh: true },                           // already in a team: stays
+  { id: "dev/gone-chief", labels: { ...L, "sheprd.fw.chief": "dev/x" }, fresh: true },
+  { id: "dev/mnt-chief", labels: L, fresh: true, highlighted: true },     // a chief joins no team
+  { id: "dev/other-pc", labels: { "sheprd.omarchy.chief": "dev/mnt-chief" }, fresh: true },
+  { id: "dev/left", labels: { ...L, "sheprd.fw.chief": "" }, fresh: true }, // left the team in the sidebar
+  { id: "dev/ghost", labels: L, fresh: true, closed: {} },
+];
+const chiefs = new Set(["dev/mnt-chief"]);
+const team = { "dev/placed": "dev/lf-chief" };
+return labelAdoptions(rows, (r) => r.labels, "fw", chiefs, team, (r) => r.fresh);""")
+        self.assertEqual(out, [["dev/mnt-tmp-vtm", "dev/mnt-chief"]])
+        # Without this computer's hostname nothing is read.
+        self.assertEqual(self.run_js('return labelAdoptions([{ id: "a", labels: { "sheprd.fw.chief": "c" } }], (r) => r.labels, "", new Set(["c"]), {}, () => true);'), [])
+
+    def test_new_means_recently_born_or_first_seen_after_the_sidebar_started(self):
+        out = self.run_js("""
+const now = 1000000;
+return [
+  isNewTerminal(now - 5000, undefined, now - 999999, now),   // born 5 s ago
+  isNewTerminal(now - ADOPT_MS, undefined, 0, now),          // born too long ago
+  isNewTerminal(now - 999999, now - 1000, 0, now),           // birth wins over first sight
+  isNewTerminal(undefined, now - 1000, now - 5000, now),     // first seen after the start
+  isNewTerminal(undefined, now - 5000, now - 5000, now),     // seen in the first render: not new
+  isNewTerminal(undefined, undefined, 0, now),
+];""")
+        self.assertEqual(out, [True, False, False, True, False, False])
+
+    def test_new_terminals_keep_their_spawners_labels_until_adopted(self):
+        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
+            source = handle.read()
+        stamp = source.split("  stampLabels() {", 1)[1].split("\n  }\n", 1)[0]
+        self.assertIn("if (this.isNew(address, Date.now())) continue;", stamp)
+        # Adopted into the document (marks.team), only once the view is read.
+        self.assertIn('const joins = shared("sheprd.view") == null ? [] : labelAdoptions(', source)
+        self.assertIn("teamJoined(y, chief, [id])", source)
+
     def test_team_layout_reads_each_rows_own_chief(self):
         out = self.run_js("""
 const rows = [{ id: "c", chief: null, c: 1 }, { id: "m", chief: "c" }, { id: "x", chief: null }];
