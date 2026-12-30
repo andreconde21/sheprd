@@ -1535,6 +1535,142 @@ return Object.fromEntries([...out].map(([k, v]) => [k, [v.project, v.chief]]));"
         # desk was moved to Other on purpose; a new teammate takes fin's project and chief.
         self.assertEqual(out, {"fin": ["Ops", "t38"], "desk": [None, None], "new": ["Ops", "t38"]})
 
+    ADOPT_ROWS = """
+const L = { "sheprd.fw.project": "Maintenances", "sheprd.fw.chief": "dev/mnt-chief" };
+const row = (id, extra = {}) => ({ id, a: { address: extra.address ?? id }, labels: L, ...extra });
+const chiefs = new Set(["dev/mnt-chief"]);
+const adopt = (rows, team = {}) => labelAdoptions(rows, (r) => r.labels, "fw", chiefs, team).map((j) => [j.id, j.chief, j.drop]);
+"""
+
+    def test_a_terminal_labelled_with_a_current_chief_joins_its_team(self):
+        # Its space may belong to another project: labelPlaces' base is not asked.
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/mnt-tmp-vtm")]);')
+        self.assertEqual(out, [["dev/mnt-tmp-vtm", "dev/mnt-chief", None]])
+
+    def test_a_row_already_in_a_team_stays_there(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/placed")], { "dev/placed": "dev/lf-chief" });')
+        self.assertEqual(out, [])
+
+    def test_a_chief_joins_no_team(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/c2", { highlighted: true }), row("dev/mnt-chief")]);')
+        self.assertEqual(out, [])
+
+    def test_a_label_naming_no_current_chief_is_ignored(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/x", { labels: { "sheprd.fw.chief": "dev/gone" } })]);')
+        self.assertEqual(out, [])
+
+    def test_another_computers_chief_label_is_not_read(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return [adopt([row("dev/x", { labels: { "sheprd.omarchy.chief": "dev/mnt-chief" } })]), '
+                          'labelAdoptions([row("dev/y")], (r) => r.labels, "", chiefs, {})];')
+        self.assertEqual(out, [[], []])
+
+    def test_offloaded_and_closed_rows_are_not_adopted(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/o", { offloaded: {} }), row("dev/c", { closed: {} })]);')
+        self.assertEqual(out, [])
+
+    def test_leave_team_clears_every_computers_chief_label_so_it_is_not_adopted_back(self):
+        out = self.run_js(self.ADOPT_ROWS + """
+const seen = { ...L, "sheprd.omarchy.chief": "dev/mnt-chief", "sheprd.omarchy.project": "Ops" };
+const keys = chiefLabelKeys(seen, "fw");
+const pending = Object.fromEntries(keys.map((k) => [k, ""]));
+// What the render reads after Leave team: the pending clear over the seen labels.
+const after = adopt([row("dev/left", { labels: { ...seen, ...pending } })]);
+return { keys, after, fresh: chiefLabelKeys({}, "dev"), unmark: chiefLabelKeys(seen, null, ["dev/mnt-chief"]), other: chiefLabelKeys(seen, null, ["dev/x"]) };""")
+        self.assertEqual(sorted(out["keys"]), ["sheprd.fw.chief", "sheprd.omarchy.chief"])
+        self.assertEqual(out["after"], [])
+        # Not seen yet: this computer's key is cleared anyway.
+        self.assertEqual(out["fresh"], ["sheprd.dev.chief"])
+        # Unmarking a chief clears only labels naming it.
+        self.assertEqual(sorted(out["unmark"]), ["sheprd.fw.chief", "sheprd.omarchy.chief"])
+        self.assertEqual(out["other"], [])
+
+    def test_a_row_whose_chief_label_was_cleared_lately_is_held(self):
+        # Leave team from the menu popup: the render may not see that popup's pending clear yet.
+        out = self.run_js(self.ADOPT_ROWS + 'return labelAdoptions([row("dev/a"), row("dev/b")], (r) => r.labels, "fw", chiefs, {}, (r) => r.id === "dev/a").map((j) => j.id);')
+        self.assertEqual(out, ["dev/b"])
+
+    def test_adopting_by_name_drops_the_same_chiefs_entry_by_address(self):
+        out = self.run_js(self.ADOPT_ROWS + """
+const team = { t9b: "dev/mnt-chief", t9c: "dev/lf-chief" };
+const joins = labelAdoptions([row("dev/mnt-tmp-vtm", { address: "t9b" }), row("dev/mnt-tmp-wp", { address: "t9c" })], (r) => r.labels, "fw", chiefs, team);
+return { joins: joins.map((j) => [j.id, j.drop]), m: adopted({ highlighted: ["dev/mnt-chief"], team }, joins) };""")
+        # wp is in lf-chief's team by its address: it stays there.
+        self.assertEqual(out["joins"], [["dev/mnt-tmp-vtm", "t9b"]])
+        self.assertEqual(out["m"]["team"], {"t9c": "dev/lf-chief", "dev/mnt-tmp-vtm": "dev/mnt-chief"})
+
+    def test_a_row_in_another_chiefs_team_by_address_is_not_adopted(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/mnt-tmp-wp", { address: "t9c" })], { t9c: "dev/lf-chief" });')
+        self.assertEqual(out, [])
+
+    def test_the_render_reads_pending_label_sends_over_what_was_seen(self):
+        out = self.run_js("""
+const seen = new Map([["t1", { "sheprd.fw.chief": "c", "sheprd.fw.project": "P" }]]);
+const pending = new Map([["t1", { kv: { "sheprd.fw.chief": "" } }]]);
+return [rowLabels({ a: { address: "t1" } }, seen, pending), rowLabels({ a: { address: "t1" }, closed: { rec: { labels: { x: "1" } } } }, seen, pending)];""")
+        self.assertEqual(out, [{"sheprd.fw.chief": "", "sheprd.fw.project": "P"}, {"x": "1"}])
+
+    def test_clears_send_every_chief_key_and_hold_the_values_cleared(self):
+        out = self.run_js("""
+const L = { "sheprd.fw.chief": "c1", "sheprd.om.chief": "c1", "sheprd.fw.project": "P" };
+const a = chiefClears([["t1", L], ["t2", {}]], "fw", null, { old: { "sheprd.fw.chief": "c9" } });
+const many = {};
+for (let i = 0; i < CHIEF_HOLDS_MAX + 5; i++) many["a" + i] = { k: "v" };
+const b = chiefClears([["new", { "sheprd.fw.chief": "c1" }]], "fw", null, many);
+return { a, size: Object.keys(b.holds).length, newest: Object.keys(b.holds).pop(), oldestKept: Object.keys(b.holds)[0] };""")
+        self.assertEqual(out["a"]["sends"], [["t1", {"sheprd.fw.chief": "", "sheprd.om.chief": ""}], ["t2", {"sheprd.fw.chief": ""}]])
+        # Nothing to hold for t2: it had no value.
+        self.assertEqual(out["a"]["holds"], {"old": {"sheprd.fw.chief": "c9"}, "t1": {"sheprd.fw.chief": "c1", "sheprd.om.chief": "c1"}})
+        self.assertEqual((out["size"], out["newest"], out["oldestKept"]), (200, "new", "a6"))
+
+    def test_a_hold_goes_only_once_its_label_is_seen_gone_or_changed(self):
+        out = self.run_js("""
+const holds = { same: { k: "c" }, gone: { k: "c" }, changed: { k: "c" }, unseen: { k: "c" } };
+const seen = { same: { k: "c" }, gone: {}, changed: { k: "d" } };
+return [holdsSettled(holds, (a) => seen[a]), holdsSettled({ same: { k: "c" } }, (a) => seen[a])];""")
+        # No time limit: a clear that never lands keeps holding.
+        self.assertEqual(out, [{"same": {"k": "c"}, "unseen": {"k": "c"}}, None])
+
+    def test_a_hold_holds_only_while_the_label_still_has_the_value_cleared(self):
+        out = self.run_js("""
+const h = { t1: { k: "c" } };
+return [chiefHeld(h, "t1", { k: "c" }, "k"), chiefHeld(h, "t1", { k: "d" }, "k"), chiefHeld(h, "t1", undefined, "k"), chiefHeld(h, "t2", { k: "c" }, "k")];""")
+        self.assertEqual(out, [True, False, False, False])
+
+    FAKE_IO = """
+const io = (holds = {}) => { const o = { h: holds, sent: [], set: 0 }; o.holds = () => o.h; o.setHolds = (h) => { o.h = h; o.set++; }; o.send = (a, kv) => o.sent.push([a, kv]); return o; };
+"""
+
+    def test_apply_clears_sends_and_records_the_holds(self):
+        out = self.run_js(self.FAKE_IO + """
+const x = io();
+applyClears({ entries: [["t1", { "sheprd.fw.chief": "c1" }]], me: "fw", only: null }, x);
+return { sent: x.sent, holds: x.h };""")
+        self.assertEqual(out, {"sent": [["t1", {"sheprd.fw.chief": ""}]], "holds": {"t1": {"sheprd.fw.chief": "c1"}}})
+
+    def test_unmarking_a_chief_clears_its_team_and_marking_one_clears_its_own_chief(self):
+        out = self.run_js("""
+const entries = [["t1", { "sheprd.fw.chief": "local/c1" }], ["t2", { "sheprd.om.chief": "t5" }], ["t3", { "sheprd.fw.chief": "local/other" }], ["t5", { "sheprd.fw.chief": "local/c0" }]];
+const un = chiefToggleEffects({ highlighted: ["local/c1"], team: { a: "local/c1" } }, "local/c1", "t5", entries, "fw");
+const mk = chiefToggleEffects({ highlighted: [], team: { "local/c1": "local/c0" } }, "local/c1", "t5", entries, "fw");
+return { un: [un.marks, chiefClears(un.clears.entries, un.clears.me, un.clears.only, {}).sends],
+         mk: [mk.marks, chiefClears(mk.clears.entries, mk.clears.me, mk.clears.only, {}).sends] };""")
+        self.assertEqual(out["un"], [{"highlighted": [], "team": {}}, [["t1", {"sheprd.fw.chief": ""}], ["t2", {"sheprd.om.chief": ""}]]])
+        self.assertEqual(out["mk"], [{"highlighted": ["local/c1"], "team": {}}, [["t5", {"sheprd.fw.chief": ""}]]])
+
+    def test_the_render_step_saves_joins_drops_address_entries_and_respects_holds(self):
+        out = self.run_js(self.ADOPT_ROWS + self.FAKE_IO + """
+const seen = { t9b: L, t9c: L, t9d: L };
+const rows = [row("dev/vtm", { address: "t9b" }), row("dev/wp", { address: "t9c" }), row("dev/pb", { address: "t9d" })];
+let saved = null;
+// wp's clear was sent but not seen yet; pb's was seen changed earlier: let go.
+const x = io({ t9c: { "sheprd.fw.chief": "dev/mnt-chief" }, t9d: { "sheprd.fw.chief": "dev/old" } });
+const team = adoptStep({ team: { t9b: "dev/mnt-chief" }, rows, labelsOf: (r) => seen[r.a.address], seenOf: (a) => seen[a], me: "fw", chiefs, io: x,
+  save: (change) => { saved = change({ highlighted: ["dev/mnt-chief"], team: { t9b: "dev/mnt-chief" } }); } });
+return { team, saved: saved && saved.team, holds: x.h };""")
+        self.assertEqual(out["team"], {"dev/vtm": "dev/mnt-chief", "dev/pb": "dev/mnt-chief"})
+        self.assertEqual(out["saved"], {"dev/vtm": "dev/mnt-chief", "dev/pb": "dev/mnt-chief"})
+        self.assertEqual(out["holds"], {"t9c": {"sheprd.fw.chief": "dev/mnt-chief"}})
+
     def test_team_layout_reads_each_rows_own_chief(self):
         out = self.run_js("""
 const rows = [{ id: "c", chief: null, c: 1 }, { id: "m", chief: "c" }, { id: "x", chief: null }];
@@ -1547,7 +1683,8 @@ return teamLayout(rows, null, (r) => r.c).map((e) => [e.row.id, e.team && e.team
         move = source.split("function moveSpace(space, name) {", 1)[1].split("\n}\n", 1)[0]
         # Other is "-": hc drops an empty value, and a missing one lets a teammate pull it back.
         self.assertIn('{ project: name ?? OTHER_LABEL }', move)
-        self.assertEqual(source.count('setLabels(addresses, { chief: "" })'), 3)
+        self.assertEqual(source.count("clearChiefLabels(addresses);"), 3)
+        self.assertNotIn('{ chief: "" }', source)
 
     def test_label_keys_are_per_computer(self):
         out = self.run_js('return [labelKey(labelHost("andreconde-framework-laptop13"), "project"), labelHost("My.Host")];')

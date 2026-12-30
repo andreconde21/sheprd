@@ -121,13 +121,133 @@ function labelPlaces(rows, base, labelsOf, me, projects, chiefs) {
   }
   return out;
 }
+// A chief label nobody in the document explains came from outside: the
+// sidebar stamps sheprd.<host>.chief only on a row it shows in a team, and
+// every action that takes a row out of one (a move, Leave team, marking or
+// unmarking a chief) clears every computer's chief label on it at once
+// (chiefClears). So a live row whose label names a current chief, in no team
+// (by id, or by its bare address before its hc name was known), not a chief
+// itself, was labelled by its spawner (`hc label`): it joins that team, and
+// shows in the chief's project whatever its space (SHE-100035). [held]: a
+// clear sent but not seen yet (chiefHeld). Returns { id, chief, drop } to
+// apply with adopted(); [drop] is the address entry for the same chief.
+function labelAdoptions(rows, labelsOf, me, chiefs, team, held = () => false) {
+  const out = [];
+  for (const r of rows) {
+    if (r.highlighted || r.offloaded || r.closed || team[r.id] || held(r)) continue;
+    const chief = (labelsOf(r) ?? {})[labelKey(me, "chief")];
+    if (!chief || chief === r.id || !chiefs.has(chief)) continue;
+    const address = r.a?.address;
+    const byAddress = address && address !== r.id ? team[address] : undefined;
+    if (byAddress && byAddress !== chief) continue; // in another chief's team by address
+    out.push({ id: r.id, chief, drop: byAddress ? address : null });
+  }
+  return out;
+}
+function adopted(m, joins) {
+  let out = m;
+  for (const j of joins) {
+    out = teamJoined(out, j.chief, [j.id]);
+    if (j.drop) out = teamLeft(out, [j.drop]);
+  }
+  return out;
+}
+// A terminal's labels as the sidebar reads them: [pending] sends (labelPending)
+// over what was seen; an offloaded or closed row's from its record.
+const withPending = (address, labels, pending) => ({ ...(labels ?? {}), ...(pending?.get(address)?.kv ?? {}) });
+const rowLabels = (r, seen, pending) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels
+  : withPending(r.a.address, seen.get(r.a.address), pending));
+// Every computer's chief label on a terminal ([labels]: as read, pending
+// sends included), and always this computer's ([me]): the keys a move or
+// Leave team clears. [only]: just the labels naming one of these chiefs
+// (unmarking a chief).
+function chiefLabelKeys(labels, me, only = null) {
+  const keys = Object.entries(labels ?? {})
+    .filter(([k, v]) => /^sheprd\.[^.]+\.chief$/.test(k) && v && (!only || only.includes(v)))
+    .map(([k]) => k);
+  if (me && !only && !keys.includes(labelKey(me, "chief"))) keys.push(labelKey(me, "chief"));
+  return keys;
+}
+// Holds: address → { label key: the chief value cleared }, kept (shared, so a
+// menu popup's clears reach the sidebar) until that label is seen gone or
+// changed. A clear that never lands keeps holding: no time limit. The newest
+// CHIEF_HOLDS_MAX addresses are kept.
+const CHIEF_HOLDS_MAX = 200;
+const chiefHeld = (holds, address, seen, key) => {
+  const v = holds?.[address]?.[key];
+  return Boolean(v) && (seen ?? {})[key] === v;
+};
+// The clears for [entries] ([address, labels as read]): { sends: [[address,
+// kv]], holds } with the values cleared added to [holds].
+function chiefClears(entries, me, only, holds) {
+  const sends = [];
+  const next = { ...(holds ?? {}) };
+  for (const [a, labels] of entries) {
+    const keys = chiefLabelKeys(labels, me, only);
+    if (!keys.length) continue;
+    sends.push([a, Object.fromEntries(keys.map((k) => [k, ""]))]);
+    const was = Object.fromEntries(keys.filter((k) => labels?.[k]).map((k) => [k, labels[k]]));
+    if (!Object.keys(was).length) continue;
+    const before = next[a] ?? {};
+    delete next[a]; // re-added last: the newest
+    next[a] = { ...before, ...was };
+  }
+  return { sends, holds: Object.fromEntries(Object.entries(next).slice(-CHIEF_HOLDS_MAX)) };
+}
+// [holds] without the labels seen gone or changed ([seenOf]: an address's
+// labels as seen, undefined when not seen: kept); null when nothing went.
+function holdsSettled(holds, seenOf) {
+  let changed = false;
+  const out = {};
+  for (const [a, kv] of Object.entries(holds ?? {})) {
+    const seen = seenOf(a);
+    const left = seen ? Object.fromEntries(Object.entries(kv).filter(([k, v]) => seen[k] === v)) : kv;
+    if (Object.keys(left).length !== Object.keys(kv).length) changed = true;
+    if (Object.keys(left).length) out[a] = left;
+  }
+  return changed ? out : null;
+}
+// Sends [c]'s clears and records their holds. [io]: { holds(), setHolds(h), send(address, kv) }.
+function applyClears(c, io) {
+  const plan = chiefClears(c.entries, c.me, c.only, io.holds());
+  for (const [a, kv] of plan.sends) io.send(a, kv);
+  if (plan.sends.length) io.setHolds(plan.holds);
+}
+// Marking or unmarking [id] (at [address]) as chief: the new marks and the
+// clears. Unmarked: every label naming it goes, every computer's. Marked:
+// its own chief labels go, or unmarking it later would put it back in the
+// team it left. [entries]: [address, labels as read] of every terminal.
+function chiefToggleEffects(m, id, address, entries, me) {
+  const was = m.highlighted.includes(id) || m.highlighted.includes(address);
+  const own = entries.find(([a]) => a === address)?.[1] ?? {};
+  return {
+    marks: chiefToggled(m, id, address),
+    clears: was ? { entries, me: null, only: [id, address] } : { entries: [[address, own]], me, only: null },
+  };
+}
+// The render's adoption: holds settled against what is seen, joins saved
+// through [save] (saveMarks), and the team map the render goes on with.
+function adoptStep({ team, rows, labelsOf, seenOf, me, chiefs, io, save }) {
+  const settled = holdsSettled(io.holds(), seenOf);
+  if (settled) io.setHolds(settled);
+  const holds = settled ?? io.holds();
+  const held = (r) => chiefHeld(holds, r.a.address, seenOf(r.a.address), labelKey(me, "chief"));
+  const joins = labelAdoptions(rows, labelsOf, me, chiefs, team, held);
+  const out = { ...team };
+  if (!joins.length) return out;
+  save((x) => adopted(x, joins));
+  for (const j of joins) {
+    out[j.id] = j.chief;
+    if (j.drop) delete out[j.drop];
+  }
+  return out;
+}
 // teams:end
 function toggleChief(id, address) {
-  const was = marks().highlighted.some((k) => k === id || k === address);
-  saveMarks((x) => chiefToggled(x, id, address));
-  // Unmarked: its team's labels let go of it too.
-  const key = labelKey(labelHost(shared("sheprd.hostname")), "chief");
-  if (was) setLabels(terminals().filter((t) => [id, address].includes(t.labels?.[key])).map((t) => t.address), { chief: "" });
+  const entries = terminals().map((t) => [t.address, labelsWithPending(t.address, t.labels)]);
+  const fx = chiefToggleEffects(marks(), id, address, entries, labelHost(shared("sheprd.hostname")));
+  saveMarks(() => fx.marks);
+  applyClears(fx.clears, chiefHoldsIo);
 }
 
 // Marked: the user's own flag on an agent, for the Marked filter. Separate
@@ -206,6 +326,19 @@ function setLabels(addresses, kv) {
   if (!me) return; // the hostname is not known yet
   sendLabels(addresses, Object.fromEntries(Object.entries(kv).map(([k, v]) => [labelKey(me, k), v])));
 }
+const labelsWithPending = (address, labels) => withPending(address, labels, labelPending);
+// The chief-label holds (chiefClears), shared with the menu popups.
+const chiefHoldsIo = {
+  holds: () => /** @type {Record<string, Record<string, string>>} */ (shared("sheprd.labels.chief-holds") ?? {}),
+  setHolds: (h) => setShared("sheprd.labels.chief-holds", h),
+  send: (address, kv) => sendLabels([address], kv),
+};
+// Out of a team: every computer's chief label on [addresses] cleared (chiefClears).
+function clearChiefLabels(addresses) {
+  const seen = new Map(terminals().map((t) => [t.address, t.labels]));
+  const entries = addresses.map((a) => [a, labelsWithPending(a, seen.get(a))]);
+  applyClears({ entries, me: labelHost(shared("sheprd.hostname")), only: null }, chiefHoldsIo);
+}
 function sendLabels(addresses, all) {
   const pairs = Object.entries(all).map(([k, v]) => `${k}=${v}`);
   for (const a of addresses) {
@@ -218,7 +351,7 @@ function sendLabels(addresses, all) {
 // leave their teams, and each one's space joins the project.
 function moveAgents(addresses, name) {
   saveMarks((x) => teamLeft(x, idsOf(addresses)));
-  setLabels(addresses, { chief: "" });
+  clearChiefLabels(addresses);
   const ids = new Set(agents().filter((a) => addresses.includes(a.address)).map((a) => a.space));
   for (const s of spaces()) if (ids.has(s.id)) moveSpace(s, name);
 }
@@ -1842,7 +1975,7 @@ export default class SheprdSidebar extends View {
     if (addresses.length > 1) {
       return v_flex().size_full().p(5).bg(t.popover).text_size(12.8)
         .child(label("m-sel", `${addresses.length} agents selected`))
-        .when(member, (el) => el.child(item("m-leave", "Leave their chiefs' teams", () => { saveMarks((x) => teamLeft(x, ids)); setLabels(addresses, { chief: "" }); cleared(); })))
+        .when(member, (el) => el.child(item("m-leave", "Leave their chiefs' teams", () => { saveMarks((x) => teamLeft(x, ids)); clearChiefLabels(addresses); cleared(); })))
         .child(item("m-clear", "Clear the selection", cleared, true))
         .child(div().pt(4).pb(4).child(div().h(1).bg(t.border)))
         .child(v_flex().id("m-projects").h(menuHeight(projects.length + extra) - MENU_MULTI).flex_none().overflow_y_scrollbar()
@@ -1858,7 +1991,7 @@ export default class SheprdSidebar extends View {
       .child(item("m-copy", `Copy address ${pingAddress(address)}`, () => copyAddress(address)))
       .child(item("m-mark", marked ? "Unmark" : "Mark", () => toggleMarked(address)))
       .child(item("m-hl", chief ? "Unmark chief" : "Mark as chief", () => toggleChief(myId, address)))
-      .when(member, (el) => el.child(item("m-leave", "Leave its chief's team", () => { saveMarks((x) => teamLeft(x, ids)); setLabels(addresses, { chief: "" }); })))
+      .when(member, (el) => el.child(item("m-leave", "Leave its chief's team", () => { saveMarks((x) => teamLeft(x, ids)); clearChiefLabels(addresses); })))
       // Read: out of Needs you until its next change. Unread: in it until opened.
       .child(p.menu.needs
         ? item("m-read", "Mark read", () => saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== address), dismissed: [...x.dismissed.filter((d) => !d.startsWith(`${address}@`)), `${address}@${seq}`].slice(-200) })))
@@ -2280,16 +2413,17 @@ export default class SheprdSidebar extends View {
       const at = new Map((g.project.order ?? []).map((k, i) => [k, i]));
       return (x, y) => (at.get(x.a.address) ?? 1e9) - (at.get(y.a.address) ?? 1e9) || fixed(x, y);
     };
-    // A team member sits in its chief's project, wherever its own space is.
-    const team = teamMap(m);
     const basePlace = (r) => projectFor(r.space)?.name ?? r.offloaded?.rec.offload?.project ?? r.closed?.project;
     // A row the document doesn't place keeps its project and chief from its
     // labels (SHE-100033): a reopen in a new space changes nothing.
     const me = labelHost(shared("sheprd.hostname"));
     const termLabels = this.termLabels ?? new Map();
-    const labelsOf = (r) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels
-      : { ...(termLabels.get(r.a.address) ?? {}), ...(labelPending.get(r.a.address)?.kv ?? {}) });
+    const labelsOf = (r) => rowLabels(r, termLabels, labelPending);
     const chiefIds = new Set([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => r.id));
+    // A team member sits in its chief's project, wherever its own space is.
+    // A terminal its spawner labelled with a chief joins that team (SHE-100035).
+    const team = shared("sheprd.view") == null ? { ...teamMap(m) }
+      : adoptStep({ team: teamMap(m), rows, labelsOf, seenOf: (a) => termLabels.get(a), me, chiefs: chiefIds, io: chiefHoldsIo, save: saveMarks });
     const placed_ = labelPlaces([...rows, ...ghosts], basePlace, labelsOf, me, new Set(v.projects.map((x) => x.name)), chiefIds);
     for (const [id, x] of placed_) if (x.mate && !x.chief && chiefIds.has(team[x.mate])) x.chief = team[x.mate];
     const placeOf = (r) => placed_.get(r.id)?.project;
