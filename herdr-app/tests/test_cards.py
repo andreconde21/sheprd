@@ -1535,47 +1535,67 @@ return Object.fromEntries([...out].map(([k, v]) => [k, [v.project, v.chief]]));"
         # desk was moved to Other on purpose; a new teammate takes fin's project and chief.
         self.assertEqual(out, {"fin": ["Ops", "t38"], "desk": [None, None], "new": ["Ops", "t38"]})
 
-    def test_a_new_terminal_labelled_with_a_chief_joins_its_team_whatever_its_space(self):
-        out = self.run_js("""
+    ADOPT_ROWS = """
 const L = { "sheprd.fw.project": "Maintenances", "sheprd.fw.chief": "dev/mnt-chief" };
-const rows = [
-  { id: "dev/mnt-tmp-vtm", labels: L, fresh: true },                      // spawned into a Cockpit space: joins
-  { id: "dev/old", labels: L, fresh: false },                             // labels the sidebar stamped long ago: document wins
-  { id: "dev/placed", labels: L, fresh: true },                           // already in a team: stays
-  { id: "dev/gone-chief", labels: { ...L, "sheprd.fw.chief": "dev/x" }, fresh: true },
-  { id: "dev/mnt-chief", labels: L, fresh: true, highlighted: true },     // a chief joins no team
-  { id: "dev/other-pc", labels: { "sheprd.omarchy.chief": "dev/mnt-chief" }, fresh: true },
-  { id: "dev/left", labels: { ...L, "sheprd.fw.chief": "" }, fresh: true }, // left the team in the sidebar
-  { id: "dev/ghost", labels: L, fresh: true, closed: {} },
-];
+const row = (id, extra = {}) => ({ id, a: { address: extra.address ?? id }, labels: L, ...extra });
 const chiefs = new Set(["dev/mnt-chief"]);
-const team = { "dev/placed": "dev/lf-chief" };
-return labelAdoptions(rows, (r) => r.labels, "fw", chiefs, team, (r) => r.fresh);""")
-        self.assertEqual(out, [["dev/mnt-tmp-vtm", "dev/mnt-chief"]])
-        # Without this computer's hostname nothing is read.
-        self.assertEqual(self.run_js('return labelAdoptions([{ id: "a", labels: { "sheprd.fw.chief": "c" } }], (r) => r.labels, "", new Set(["c"]), {}, () => true);'), [])
+const adopt = (rows, team = {}) => labelAdoptions(rows, (r) => r.labels, "fw", chiefs, team).map((j) => [j.id, j.chief, j.drop]);
+"""
 
-    def test_new_means_recently_born_or_first_seen_after_the_sidebar_started(self):
-        out = self.run_js("""
-const now = 1000000;
-return [
-  isNewTerminal(now - 5000, undefined, now - 999999, now),   // born 5 s ago
-  isNewTerminal(now - ADOPT_MS, undefined, 0, now),          // born too long ago
-  isNewTerminal(now - 999999, now - 1000, 0, now),           // birth wins over first sight
-  isNewTerminal(undefined, now - 1000, now - 5000, now),     // first seen after the start
-  isNewTerminal(undefined, now - 5000, now - 5000, now),     // seen in the first render: not new
-  isNewTerminal(undefined, undefined, 0, now),
-];""")
-        self.assertEqual(out, [True, False, False, True, False, False])
+    def test_a_terminal_labelled_with_a_current_chief_joins_its_team(self):
+        # Its space may belong to another project: labelPlaces' base is not asked.
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/mnt-tmp-vtm")]);')
+        self.assertEqual(out, [["dev/mnt-tmp-vtm", "dev/mnt-chief", None]])
 
-    def test_new_terminals_keep_their_spawners_labels_until_adopted(self):
-        with open(os.path.join(HERE, "..", "mods", "sheprd-sidebar", "main.js")) as handle:
-            source = handle.read()
-        stamp = source.split("  stampLabels() {", 1)[1].split("\n  }\n", 1)[0]
-        self.assertIn("if (this.isNew(address, Date.now())) continue;", stamp)
-        # Adopted into the document (marks.team), only once the view is read.
-        self.assertIn('const joins = shared("sheprd.view") == null ? [] : labelAdoptions(', source)
-        self.assertIn("teamJoined(y, chief, [id])", source)
+    def test_a_row_already_in_a_team_stays_there(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/placed")], { "dev/placed": "dev/lf-chief" });')
+        self.assertEqual(out, [])
+
+    def test_a_chief_joins_no_team(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/c2", { highlighted: true }), row("dev/mnt-chief")]);')
+        self.assertEqual(out, [])
+
+    def test_a_label_naming_no_current_chief_is_ignored(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/x", { labels: { "sheprd.fw.chief": "dev/gone" } })]);')
+        self.assertEqual(out, [])
+
+    def test_another_computers_chief_label_is_not_read(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return [adopt([row("dev/x", { labels: { "sheprd.omarchy.chief": "dev/mnt-chief" } })]), '
+                          'labelAdoptions([row("dev/y")], (r) => r.labels, "", chiefs, {})];')
+        self.assertEqual(out, [[], []])
+
+    def test_offloaded_and_closed_rows_are_not_adopted(self):
+        out = self.run_js(self.ADOPT_ROWS + 'return adopt([row("dev/o", { offloaded: {} }), row("dev/c", { closed: {} })]);')
+        self.assertEqual(out, [])
+
+    def test_leave_team_clears_every_computers_chief_label_so_it_is_not_adopted_back(self):
+        out = self.run_js(self.ADOPT_ROWS + """
+const seen = { ...L, "sheprd.omarchy.chief": "dev/mnt-chief", "sheprd.omarchy.project": "Ops" };
+const keys = chiefLabelKeys(seen, "fw");
+const pending = Object.fromEntries(keys.map((k) => [k, ""]));
+// What the render reads after Leave team: the pending clear over the seen labels.
+const after = adopt([row("dev/left", { labels: { ...seen, ...pending } })]);
+return { keys, after, fresh: chiefLabelKeys({}, "dev"), unmark: chiefLabelKeys(seen, null, ["dev/mnt-chief"]), other: chiefLabelKeys(seen, null, ["dev/x"]) };""")
+        self.assertEqual(sorted(out["keys"]), ["sheprd.fw.chief", "sheprd.omarchy.chief"])
+        self.assertEqual(out["after"], [])
+        # Not seen yet: this computer's key is cleared anyway.
+        self.assertEqual(out["fresh"], ["sheprd.dev.chief"])
+        # Unmarking a chief clears only labels naming it.
+        self.assertEqual(sorted(out["unmark"]), ["sheprd.fw.chief", "sheprd.omarchy.chief"])
+        self.assertEqual(out["other"], [])
+
+    def test_a_row_whose_chief_label_was_cleared_lately_is_held(self):
+        # Leave team from the menu popup: the render may not see that popup's pending clear yet.
+        out = self.run_js(self.ADOPT_ROWS + 'return labelAdoptions([row("dev/a"), row("dev/b")], (r) => r.labels, "fw", chiefs, {}, (r) => r.id === "dev/a").map((j) => j.id);')
+        self.assertEqual(out, ["dev/b"])
+
+    def test_adopting_by_name_drops_the_same_chiefs_entry_by_address(self):
+        out = self.run_js(self.ADOPT_ROWS + """
+const team = { t9b: "dev/mnt-chief", t9c: "dev/lf-chief" };
+const joins = labelAdoptions([row("dev/mnt-tmp-vtm", { address: "t9b" }), row("dev/mnt-tmp-wp", { address: "t9c" })], (r) => r.labels, "fw", chiefs, team);
+return { joins: joins.map((j) => [j.id, j.drop]), m: adopted({ highlighted: ["dev/mnt-chief"], team }, joins) };""")
+        self.assertEqual(out["joins"], [["dev/mnt-tmp-vtm", "t9b"], ["dev/mnt-tmp-wp", None]])
+        self.assertEqual(out["m"]["team"], {"t9c": "dev/lf-chief", "dev/mnt-tmp-vtm": "dev/mnt-chief", "dev/mnt-tmp-wp": "dev/mnt-chief"})
 
     def test_team_layout_reads_each_rows_own_chief(self):
         out = self.run_js("""
@@ -1589,7 +1609,8 @@ return teamLayout(rows, null, (r) => r.c).map((e) => [e.row.id, e.team && e.team
         move = source.split("function moveSpace(space, name) {", 1)[1].split("\n}\n", 1)[0]
         # Other is "-": hc drops an empty value, and a missing one lets a teammate pull it back.
         self.assertIn('{ project: name ?? OTHER_LABEL }', move)
-        self.assertEqual(source.count('setLabels(addresses, { chief: "" })'), 3)
+        self.assertEqual(source.count("clearChiefLabels(addresses);"), 3)
+        self.assertNotIn('{ chief: "" }', source)
 
     def test_label_keys_are_per_computer(self):
         out = self.run_js('return [labelKey(labelHost("andreconde-framework-laptop13"), "project"), labelHost("My.Host")];')

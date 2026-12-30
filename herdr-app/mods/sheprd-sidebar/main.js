@@ -121,33 +121,65 @@ function labelPlaces(rows, base, labelsOf, me, projects, chiefs) {
   }
   return out;
 }
-// A terminal spawned with a chief's labels (sheprd.<host>.chief, the spawner's
-// `hc label`) joins that chief's team in the document, so it shows in the
-// chief's project even when its space belongs to another (SHE-100035). Only
-// while new (ADOPT_MS from its birth, or from first sight after this sidebar
-// started when the birth is unknown): later a label is the sidebar's own
-// stamp, and the document wins, so a move on another computer is not undone.
-// Chiefs, members already in a team and labels naming no current chief are
-// left alone. Returns [id, chief] pairs to join.
-const ADOPT_MS = 120000;
-const isNewTerminal = (born, first, from, now) => (born != null ? now - born < ADOPT_MS : first != null && first > from && now - first < ADOPT_MS);
-function labelAdoptions(rows, labelsOf, me, chiefs, team, isNew) {
-  if (!me) return [];
+// A chief label nobody in the document explains came from outside: the
+// sidebar stamps sheprd.<host>.chief only on a row it shows in a team, and
+// every action that takes a row out of one (a move, Leave team, marking or
+// unmarking a chief) clears every computer's chief label on it at once
+// (chiefLabelKeys). So a live row whose label names a current chief, with no
+// team entry, not a chief itself, was labelled by its spawner (`hc label`):
+// it joins that team, and shows in the chief's project whatever its space
+// (SHE-100035). Read through labelsOf, so a clear still pending counts;
+// [held] rows had theirs cleared lately, maybe from a menu popup whose
+// pending sends this render can't see (CHIEF_HOLD_MS): not adopted. Returns { id, chief, drop } to apply with adopted(); [drop] is the row's
+// address when it joined the same chief by address before its hc name was
+// known.
+const CHIEF_HOLD_MS = 300000;
+function labelAdoptions(rows, labelsOf, me, chiefs, team, held = () => false) {
   const out = [];
   for (const r of rows) {
-    if (r.highlighted || r.offloaded || r.closed || team[r.id] || !isNew(r)) continue;
+    if (r.highlighted || r.offloaded || r.closed || team[r.id] || held(r)) continue;
     const chief = (labelsOf(r) ?? {})[labelKey(me, "chief")];
-    if (chief && chief !== r.id && chiefs.has(chief)) out.push([r.id, chief]);
+    if (!chief || chief === r.id || !chiefs.has(chief)) continue;
+    const address = r.a?.address;
+    out.push({ id: r.id, chief, drop: address && address !== r.id && team[address] === chief ? address : null });
   }
   return out;
+}
+function adopted(m, joins) {
+  let out = m;
+  for (const j of joins) {
+    out = teamJoined(out, j.chief, [j.id]);
+    if (j.drop) out = teamLeft(out, [j.drop]);
+  }
+  return out;
+}
+// Every computer's chief label on a terminal ([labels]: as read, pending
+// sends included), and always this computer's ([me]): the keys a move or
+// Leave team clears, so no sidebar adopts the row back (labelAdoptions).
+// [only]: just the labels naming one of these chiefs (unmarking a chief).
+function chiefLabelKeys(labels, me, only = null) {
+  const keys = Object.entries(labels ?? {})
+    .filter(([k, v]) => /^sheprd\.[^.]+\.chief$/.test(k) && v && (!only || only.includes(v)))
+    .map(([k]) => k);
+  if (me && !only && !keys.includes(labelKey(me, "chief"))) keys.push(labelKey(me, "chief"));
+  return keys;
 }
 // teams:end
 function toggleChief(id, address) {
   const was = marks().highlighted.some((k) => k === id || k === address);
   saveMarks((x) => chiefToggled(x, id, address));
-  // Unmarked: its team's labels let go of it too.
-  const key = labelKey(labelHost(shared("sheprd.hostname")), "chief");
-  if (was) setLabels(terminals().filter((t) => [id, address].includes(t.labels?.[key])).map((t) => t.address), { chief: "" });
+  // Unmarked: its team's labels let go of it too, every computer's. Marked:
+  // its own chief labels go, or unmarking it later would put it back in the
+  // team it left (labelAdoptions).
+  if (was) {
+    const gone = [];
+    for (const t of terminals()) {
+      const keys = chiefLabelKeys(labelsWithPending(t.address, t.labels), null, [id, address]);
+      if (keys.length) sendLabels([t.address], Object.fromEntries(keys.map((k) => [k, ""])));
+      if (keys.length) gone.push(t.address);
+    }
+    chiefsCleared(gone);
+  } else clearChiefLabels([address]);
 }
 
 // Marked: the user's own flag on an agent, for the Marked filter. Separate
@@ -226,6 +258,26 @@ function setLabels(addresses, kv) {
   if (!me) return; // the hostname is not known yet
   sendLabels(addresses, Object.fromEntries(Object.entries(kv).map(([k, v]) => [labelKey(me, k), v])));
 }
+// A terminal's labels as the sidebar reads them: pending sends over what was seen.
+const labelsWithPending = (address, labels) => ({ ...(labels ?? {}), ...(labelPending.get(address)?.kv ?? {}) });
+// Out of a team: every computer's chief label on [addresses] cleared (chiefLabelKeys).
+function clearChiefLabels(addresses) {
+  const me = labelHost(shared("sheprd.hostname"));
+  const seen = new Map(terminals().map((t) => [t.address, t.labels]));
+  for (const a of addresses) {
+    const keys = chiefLabelKeys(labelsWithPending(a, seen.get(a)), me);
+    if (keys.length) sendLabels([a], Object.fromEntries(keys.map((k) => [k, ""])));
+  }
+  chiefsCleared(addresses);
+}
+// Shared, so the sidebar's render holds off adopting them while a popup's
+// clear is still on its way (labelAdoptions' held).
+function chiefsCleared(addresses) {
+  const now = Date.now();
+  const was = /** @type {Record<string, number>} */ (shared("sheprd.labels.chief-cleared") ?? {});
+  const kept = Object.fromEntries(Object.entries(was).filter(([, at]) => now - at < CHIEF_HOLD_MS));
+  if (addresses.length) setShared("sheprd.labels.chief-cleared", { ...kept, ...Object.fromEntries(addresses.map((a) => [a, now])) });
+}
 function sendLabels(addresses, all) {
   const pairs = Object.entries(all).map(([k, v]) => `${k}=${v}`);
   for (const a of addresses) {
@@ -238,7 +290,7 @@ function sendLabels(addresses, all) {
 // leave their teams, and each one's space joins the project.
 function moveAgents(addresses, name) {
   saveMarks((x) => teamLeft(x, idsOf(addresses)));
-  setLabels(addresses, { chief: "" });
+  clearChiefLabels(addresses);
   const ids = new Set(agents().filter((a) => addresses.includes(a.address)).map((a) => a.space));
   for (const s of spaces()) if (ids.has(s.id)) moveSpace(s, name);
 }
@@ -1193,8 +1245,6 @@ export default class SheprdSidebar extends View {
     }
     for (const [address, want] of this.labelWant ?? []) {
       if (labelPending.has(address)) continue;
-      // A new terminal keeps its spawner's labels until they are read (labelAdoptions).
-      if (this.isNew(address, Date.now())) continue;
       const now = have.get(address);
       if (!now) continue; // not seen with its labels yet: nothing to compare
       const diff = Object.entries(want).filter(([k, v]) => (now[k] ?? "") !== v);
@@ -1279,7 +1329,6 @@ export default class SheprdSidebar extends View {
     const ts = terminals();
     // Only terminals that come with labels: without, nothing is compared.
     this.termLabels = new Map(ts.filter((x) => x.labels).map((x) => [x.address, x.labels]));
-    this.termBorn = new Map(ts.filter((x) => typeof x.created_ms === "number").map((x) => [x.address, x.created_ms]));
     setShared("sheprd.labels.seen", [ts.length, this.termLabels.size]); // checked on the device (SHE-100033)
     if (this.loading) return;
     this.loading = true;
@@ -1620,11 +1669,6 @@ export default class SheprdSidebar extends View {
   // counts from now, anything else from its tab's last change if the app saw
   // one, else unknown (0). Returns the agents never seen before, once the
   // sidebar has seen any (so a fresh install doesn't count everyone as new).
-  // A terminal born (or, birth unknown, first seen) under ADOPT_MS ago.
-  isNew(address, now) {
-    return isNewTerminal(this.termBorn?.get(address), this.changed?.[address]?.first, this.sightedFrom ?? Infinity, now);
-  }
-
   track(list, now) {
     let dirty = false;
     const fresh = [];
@@ -1870,7 +1914,7 @@ export default class SheprdSidebar extends View {
     if (addresses.length > 1) {
       return v_flex().size_full().p(5).bg(t.popover).text_size(12.8)
         .child(label("m-sel", `${addresses.length} agents selected`))
-        .when(member, (el) => el.child(item("m-leave", "Leave their chiefs' teams", () => { saveMarks((x) => teamLeft(x, ids)); setLabels(addresses, { chief: "" }); cleared(); })))
+        .when(member, (el) => el.child(item("m-leave", "Leave their chiefs' teams", () => { saveMarks((x) => teamLeft(x, ids)); clearChiefLabels(addresses); cleared(); })))
         .child(item("m-clear", "Clear the selection", cleared, true))
         .child(div().pt(4).pb(4).child(div().h(1).bg(t.border)))
         .child(v_flex().id("m-projects").h(menuHeight(projects.length + extra) - MENU_MULTI).flex_none().overflow_y_scrollbar()
@@ -1886,7 +1930,7 @@ export default class SheprdSidebar extends View {
       .child(item("m-copy", `Copy address ${pingAddress(address)}`, () => copyAddress(address)))
       .child(item("m-mark", marked ? "Unmark" : "Mark", () => toggleMarked(address)))
       .child(item("m-hl", chief ? "Unmark chief" : "Mark as chief", () => toggleChief(myId, address)))
-      .when(member, (el) => el.child(item("m-leave", "Leave its chief's team", () => { saveMarks((x) => teamLeft(x, ids)); setLabels(addresses, { chief: "" }); })))
+      .when(member, (el) => el.child(item("m-leave", "Leave its chief's team", () => { saveMarks((x) => teamLeft(x, ids)); clearChiefLabels(addresses); })))
       // Read: out of Needs you until its next change. Unread: in it until opened.
       .child(p.menu.needs
         ? item("m-read", "Mark read", () => saveMarks((x) => ({ ...x, unread: x.unread.filter((u) => u !== address), dismissed: [...x.dismissed.filter((d) => !d.startsWith(`${address}@`)), `${address}@${seq}`].slice(-200) })))
@@ -2206,7 +2250,6 @@ export default class SheprdSidebar extends View {
     const v = view();
     const all = agents();
     const fresh = this.track(all, now);
-    this.sightedFrom ??= now; // agents first seen in the first render are not new (isNew)
     // A new agent started while showing Marked is marked, so it stays in view.
     if (v.filter === "marked" && fresh.length) {
       saveMarks((x) => ({ ...x, marked: [...x.marked, ...fresh.filter((a) => !x.marked.includes(a))] }));
@@ -2317,13 +2360,18 @@ export default class SheprdSidebar extends View {
     const me = labelHost(shared("sheprd.hostname"));
     const termLabels = this.termLabels ?? new Map();
     const labelsOf = (r) => (r.offloaded ? r.offloaded.rec.labels : r.closed ? r.closed.rec.labels
-      : { ...(termLabels.get(r.a.address) ?? {}), ...(labelPending.get(r.a.address)?.kv ?? {}) });
+      : labelsWithPending(r.a.address, termLabels.get(r.a.address)));
     const chiefIds = new Set([...rows, ...ghosts].filter((r) => r.highlighted).map((r) => r.id));
-    // A new terminal its spawner labelled with a chief joins that team (SHE-100035).
-    const joins = shared("sheprd.view") == null ? [] : labelAdoptions(rows, labelsOf, me, chiefIds, team, (r) => this.isNew(r.a.address, now));
+    // A terminal its spawner labelled with a chief joins that team (SHE-100035).
+    const chiefCleared = /** @type {Record<string, number>} */ (shared("sheprd.labels.chief-cleared") ?? {});
+    const chiefHeld = (r) => now - (chiefCleared[r.a.address] ?? -Infinity) < CHIEF_HOLD_MS;
+    const joins = shared("sheprd.view") == null ? [] : labelAdoptions(rows, labelsOf, me, chiefIds, team, chiefHeld);
     if (joins.length) {
-      saveMarks((x) => joins.reduce((y, [id, chief]) => teamJoined(y, chief, [id]), x));
-      for (const [id, chief] of joins) team[id] = chief;
+      saveMarks((x) => adopted(x, joins));
+      for (const j of joins) {
+        team[j.id] = j.chief;
+        if (j.drop) delete team[j.drop];
+      }
     }
     const placed_ = labelPlaces([...rows, ...ghosts], basePlace, labelsOf, me, new Set(v.projects.map((x) => x.name)), chiefIds);
     for (const [id, x] of placed_) if (x.mate && !x.chief && chiefIds.has(team[x.mate])) x.chief = team[x.mate];
